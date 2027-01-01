@@ -1,0 +1,391 @@
+/**
+ * End-to-end validation & stdio MCP test suite for silopdf-plugin.
+ */
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+
+const require = createRequire(import.meta.url);
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ROOT = path.resolve(__dirname, "..");
+
+const ALLOWED_MANIFEST_KEYS = new Set([
+  "$schema",
+  "name",
+  "displayName",
+  "description",
+  "version",
+  "disabled",
+  "logo",
+  "suggestedPrompts",
+  "skills",
+  "author",
+  "homepage",
+  "repository",
+  "license",
+  "keywords",
+  "extensions",
+]);
+
+function validatePluginStructure() {
+  console.log("[1/3] Validating plugin.json, mcp_config.json, SKILL.md, logo, and static safety...");
+
+  const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, "plugin.json"), "utf8"));
+  for (const key of Object.keys(manifest)) {
+    assert.ok(ALLOWED_MANIFEST_KEYS.has(key), `Unknown top-level field in plugin.json: ${key}`);
+  }
+  assert.match(manifest.name, /^[a-z0-9]+(-[a-z0-9]+)*$/, "name must be lowercase kebab-case");
+  assert.ok(
+    !/^(antigravity|gemini|claude|cursor)/i.test(manifest.name),
+    "name must not start with restricted platform name"
+  );
+  assert.ok(manifest.version && /^\d+\.\d+\.\d+$/.test(manifest.version), "valid semver version required");
+  assert.ok(manifest.displayName && manifest.description, "displayName and description required");
+  assert.ok(
+    Array.isArray(manifest.suggestedPrompts) &&
+      manifest.suggestedPrompts.length >= 1 &&
+      manifest.suggestedPrompts.length <= 3,
+    "suggestedPrompts must contain 1-3 items"
+  );
+  for (const p of manifest.suggestedPrompts) {
+    assert.ok(typeof p === "string" && p.trim().length > 0, "empty suggestedPrompt");
+  }
+
+  const logoPath = path.join(ROOT, manifest.logo);
+  assert.ok(fs.existsSync(logoPath), `Missing logo file: ${logoPath}`);
+  assert.match(manifest.logo, /\.(svg|png|jpg|jpeg|webp)$/i, "logo must use supported image extension");
+  const logoSvg = fs.readFileSync(logoPath, "utf8");
+  assert.ok(logoSvg.includes('viewBox="0 0 128 128"'), "SVG logo should be square 128x128");
+
+  const mcpCfg = JSON.parse(fs.readFileSync(path.join(ROOT, "mcp_config.json"), "utf8"));
+  assert.ok(mcpCfg.mcpServers?.local?.command === "node", "mcp_config.json must launch node");
+  assert.ok(!mcpCfg.mcpServers.local.variables, "local offline plugin should have no required variables");
+
+  const skillPath = path.join(ROOT, "skills", "silopdf", "SKILL.md");
+  const skillText = fs.readFileSync(skillPath, "utf8");
+  const fm = /^---\n([\s\S]*?)\n---/.exec(skillText);
+  assert.ok(fm, "SKILL.md must have YAML frontmatter");
+  assert.match(fm[1], /^name:\s*silopdf\s*$/m, "SKILL.md frontmatter name must match folder name 'silopdf'");
+  assert.match(fm[1], /^description:/m, "SKILL.md frontmatter must have description");
+
+  const serverPath = path.join(ROOT, "scripts", "silopdf-mcp.mjs");
+  const stat = fs.statSync(serverPath);
+  assert.ok((stat.mode & 0o111) !== 0, "scripts/silopdf-mcp.mjs must be executable (chmod 755)");
+
+  const serverSrc = fs.readFileSync(serverPath, "utf8");
+  const forbiddenImports = [
+    "node:http",
+    "node:https",
+    "node:net",
+    "node:tls",
+    "node:dgram",
+    "node:dns",
+    "node:child_process",
+    "fetch(",
+  ];
+  for (const token of forbiddenImports) {
+    assert.ok(!serverSrc.includes(token), `Forbidden network/subprocess token found: ${token}`);
+  }
+
+  for (const f of ["README.md", "LICENSE", "THIRD-PARTY-LICENSES.txt"]) {
+    assert.ok(fs.existsSync(path.join(ROOT, f)), `Missing required doc/license file: ${f}`);
+  }
+  for (const f of ["pdf-lib.min.js", "pdf.min.mjs", "pdf.worker.min.mjs"]) {
+    assert.ok(fs.existsSync(path.join(ROOT, "lib", f)), `Missing bundled lib: ${f}`);
+  }
+
+  console.log("  PASS: plugin structure, manifest schema, SKILL.md, logo, and zero-network check.");
+}
+
+async function createSamplePdfs(tmpDir) {
+  const { PDFDocument, StandardFonts, PDFName } = require(path.join(ROOT, "lib", "pdf-lib.min.js"));
+
+  // PDF A: 3 pages + full Info metadata + fake XMP stream
+  const docA = await PDFDocument.create();
+  docA.setTitle("Confidential Q4 Report");
+  docA.setAuthor("Alice Example");
+  docA.setSubject("Internal Audit");
+  docA.setKeywords(["finance", "secret"]);
+  docA.setCreator("Word Processor X");
+  docA.setProducer("Producer Y");
+  docA.setCreationDate(new Date("2026-01-15T10:00:00Z"));
+  docA.setModificationDate(new Date("2026-02-20T12:00:00Z"));
+  const xmpStream = docA.context.stream("<x:xmpmeta>SecretXMP</x:xmpmeta>", {
+    Type: "Metadata",
+    Subtype: "XML",
+  });
+  docA.catalog.set(PDFName.of("Metadata"), docA.context.register(xmpStream));
+  const font = await docA.embedFont(StandardFonts.Helvetica);
+  for (let i = 1; i <= 3; i++) {
+    const page = docA.addPage([595.28, 841.89]);
+    page.drawText(`SiloPDF Test Document A - Page ${i}`, { x: 60, y: 760, size: 18, font });
+    page.drawText(`Body marker ALPHA_${i}`, { x: 60, y: 700, size: 12, font });
+  }
+  const pdfA = path.join(tmpDir, "docA.pdf");
+  fs.writeFileSync(pdfA, Buffer.from(await docA.save()));
+
+  // PDF B: 2 pages
+  const docB = await PDFDocument.create();
+  const fontB = await docB.embedFont(StandardFonts.Helvetica);
+  for (let i = 1; i <= 2; i++) {
+    const page = docB.addPage([612, 792]);
+    page.drawText(`SiloPDF Test Document B - Page ${i}`, { x: 60, y: 720, size: 18, font: fontB });
+    page.drawText(`Body marker BETA_${i}`, { x: 60, y: 660, size: 12, font: fontB });
+  }
+  const pdfB = path.join(tmpDir, "docB.pdf");
+  fs.writeFileSync(pdfB, Buffer.from(await docB.save()));
+
+  return { pdfA, pdfB };
+}
+
+class McpClient {
+  constructor(scriptPath) {
+    this.proc = spawn(process.execPath, [scriptPath], {
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    this.nextId = 1;
+    this.pending = new Map();
+    this.stdoutBuf = "";
+    this.badStdoutLines = [];
+    this.stderrText = "";
+
+    this.proc.stdout.setEncoding("utf8");
+    this.proc.stdout.on("data", (chunk) => {
+      this.stdoutBuf += chunk;
+      let idx;
+      while ((idx = this.stdoutBuf.indexOf("\n")) !== -1) {
+        const line = this.stdoutBuf.slice(0, idx).trim();
+        this.stdoutBuf = this.stdoutBuf.slice(idx + 1);
+        if (!line) continue;
+        let msg;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          this.badStdoutLines.push(line);
+          continue;
+        }
+        if (msg.id !== undefined && this.pending.has(msg.id)) {
+          const { resolve, reject } = this.pending.get(msg.id);
+          this.pending.delete(msg.id);
+          if (msg.error) reject(new Error(`RPC error ${msg.error.code}: ${msg.error.message}`));
+          else resolve(msg.result);
+        }
+      }
+    });
+
+    this.proc.stderr.setEncoding("utf8");
+    this.proc.stderr.on("data", (chunk) => {
+      this.stderrText += chunk;
+    });
+  }
+
+  request(method, params = {}) {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    });
+  }
+
+  notify(method, params = {}) {
+    this.proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`);
+  }
+
+  async callTool(name, args) {
+    const res = await this.request("tools/call", { name, arguments: args });
+    assert.equal(res.isError, false, `Tool ${name} returned error: ${res.content?.[0]?.text}`);
+    return JSON.parse(res.content[0].text);
+  }
+
+  async close() {
+    this.proc.stdin.end();
+    await new Promise((resolve) => this.proc.on("close", resolve));
+  }
+}
+
+async function runMcpTests() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "silopdf-plugin-test-"));
+  const serverPath = path.join(ROOT, "scripts", "silopdf-mcp.mjs");
+  const client = new McpClient(serverPath);
+
+  try {
+    console.log("[2/3] Testing MCP stdio handshake & tool list...");
+    const init = await client.request("initialize", {
+      protocolVersion: "2024-11-05",
+      capabilities: {},
+      clientInfo: { name: "test-harness", version: "1.0.0" },
+    });
+    assert.equal(init.serverInfo.name, "silopdf-local");
+    client.notify("notifications/initialized");
+
+    const ping = await client.request("ping");
+    assert.deepEqual(ping, {});
+
+    const toolList = await client.request("tools/list");
+    assert.equal(toolList.tools.length, 8, `Expected 8 tools, got ${toolList.tools.length}`);
+    console.log(`  PASS: initialized (${init.protocolVersion}), ping OK, ${toolList.tools.length} tools listed.`);
+
+    console.log("[3/3] Testing all 8 offline PDF tools end-to-end...");
+    const { pdfA, pdfB } = await createSamplePdfs(tmpDir);
+
+    // 1. pdf_inspect
+    const inspected = await client.callTool("pdf_inspect", { path: pdfA });
+    assert.equal(inspected.pageCount, 3);
+    assert.equal(inspected.metadata.author, "Alice Example");
+    assert.equal(inspected.metadata.title, "Confidential Q4 Report");
+    assert.equal(inspected.hasXmpMetadata, true);
+    assert.equal(inspected.privacyStatus, "metadata_exposed");
+    console.log("  PASS 1/8: pdf_inspect detected exposed metadata + XMP.");
+
+    // 2. pdf_strip_metadata
+    const cleanPath = path.join(tmpDir, "docA.clean.pdf");
+    const stripped = await client.callTool("pdf_strip_metadata", { path: pdfA, output_path: cleanPath });
+    assert.equal(stripped.after.privacyStatus, "clean");
+    assert.equal(stripped.after.hasXmpMetadata, false);
+    assert.equal(stripped.after.metadata.author, null);
+    assert.equal(stripped.after.metadata.producer, null);
+    assert.equal(stripped.after.pageCount, 3);
+    const reInspect = await client.callTool("pdf_inspect", { path: cleanPath });
+    assert.equal(reInspect.privacyStatus, "clean");
+    console.log("  PASS 2/8: pdf_strip_metadata cleared Info + XMP + Producer (verified clean).");
+
+    // 3. pdf_merge
+    const mergedPath = path.join(tmpDir, "merged.pdf");
+    const merged = await client.callTool("pdf_merge", {
+      paths: [pdfA, pdfB],
+      page_ranges: ["1-2", "2"],
+      output_path: mergedPath,
+      strip_metadata: true,
+    });
+    assert.equal(merged.pageCount, 3);
+    assert.equal((await client.callTool("pdf_inspect", { path: mergedPath })).privacyStatus, "clean");
+    console.log("  PASS 3/8: pdf_merge combined 2 PDFs with page_ranges + strip_metadata.");
+
+    // 4. pdf_split_extract (both extract and chunk modes)
+    const extractedPath = path.join(tmpDir, "extracted.pdf");
+    const extracted = await client.callTool("pdf_split_extract", {
+      path: pdfA,
+      pages: "1,3",
+      output_path: extractedPath,
+    });
+    assert.deepEqual(extracted.extractedPages, [1, 3]);
+    const splitDir = path.join(tmpDir, "chunks");
+    const split = await client.callTool("pdf_split_extract", {
+      path: pdfA,
+      chunk_size: 2,
+      output_dir: splitDir,
+    });
+    assert.equal(split.chunkCount, 2);
+    assert.equal(split.outputs[0].pageCount, 2);
+    assert.equal(split.outputs[1].pageCount, 1);
+    console.log("  PASS 4/8: pdf_split_extract passed both extract and chunk split modes.");
+
+    // 5. pdf_reorder_rotate
+    const rotatedPath = path.join(tmpDir, "rotated.pdf");
+    const rotated = await client.callTool("pdf_reorder_rotate", {
+      path: pdfA,
+      page_order: [3, 1, 2],
+      rotations: { all: 90, 2: 180 },
+      output_path: rotatedPath,
+    });
+    assert.deepEqual(rotated.pageOrder, [3, 1, 2]);
+    const rotInspect = await client.callTool("pdf_inspect", { path: rotatedPath });
+    assert.equal(rotInspect.pages[0].rotationDeg, 90);
+    assert.equal(rotInspect.pages[1].rotationDeg, 180);
+    assert.equal(rotInspect.pages[2].rotationDeg, 90);
+    console.log("  PASS 5/8: pdf_reorder_rotate reordered and rotated pages accurately.");
+
+    // 6. pdf_compress_optimize
+    const optPath = path.join(tmpDir, "optimized.pdf");
+    const opt = await client.callTool("pdf_compress_optimize", {
+      path: pdfA,
+      output_path: optPath,
+      strip_metadata: true,
+    });
+    assert.ok(opt.afterBytes > 0);
+    assert.equal(opt.pageCount, 3);
+    console.log(`  PASS 6/8: pdf_compress_optimize (${opt.beforeBytes} -> ${opt.afterBytes} bytes, ${opt.savedPercent}%).`);
+
+    // 7. pdf_watermark
+    const wmPath = path.join(tmpDir, "watermarked.pdf");
+    const wm = await client.callTool("pdf_watermark", {
+      path: cleanPath,
+      text: "CONFIDENTIAL SILO",
+      position: "diagonal",
+      opacity: 0.25,
+      color_hex: "#DC2626",
+      output_path: wmPath,
+    });
+    assert.deepEqual(wm.stampedPages, [1, 2, 3]);
+    console.log("  PASS 7/8: pdf_watermark stamped all 3 pages.");
+
+    // 8. pdf_extract_text (verify original text + watermark text)
+    const textRes = await client.callTool("pdf_extract_text", { path: wmPath });
+    assert.equal(textRes.pageCount, 3);
+    assert.ok(textRes.pages[0].text.includes("ALPHA_1"), "Missing original body marker ALPHA_1");
+    assert.ok(
+      textRes.pages[0].text.includes("CONFIDENTIAL SILO"),
+      `Missing watermark text in extracted text: ${textRes.pages[0].text}`
+    );
+    console.log("  PASS 8/8: pdf_extract_text extracted body + watermark cleanly.");
+
+    // Also verify overwrite safeguard works
+    const errRes = await client.request("tools/call", {
+      name: "pdf_strip_metadata",
+      arguments: { path: pdfA, output_path: cleanPath },
+    });
+    assert.equal(errRes.isError, true, "Should refuse overwrite when overwrite is not true");
+    assert.match(errRes.content[0].text, /already exists/i);
+    console.log("  PASS extra 1/4: overwrite protection rejected existing output path.");
+
+    // Polish test 1: compression honesty note on already-optimized PDF
+    const optPath2 = path.join(tmpDir, "optimized2.pdf");
+    const opt2 = await client.callTool("pdf_compress_optimize", {
+      path: optPath,
+      output_path: optPath2,
+    });
+    assert.ok(opt2.savedPercent < 5, `Expected <5% savings on second optimize pass, got ${opt2.savedPercent}%`);
+    assert.match(opt2.note, /does not downsample images/i);
+    console.log("  PASS extra 2/4: pdf_compress_optimize diagnostic note verified.");
+
+    // Polish test 2: likelyScanned detection on blank/vector-only PDF vs text PDF
+    const { PDFDocument } = require(path.join(ROOT, "lib", "pdf-lib.min.js"));
+    const scanDoc = await PDFDocument.create();
+    scanDoc.addPage([595.28, 841.89]);
+    const scanPath = path.join(tmpDir, "scan.pdf");
+    fs.writeFileSync(scanPath, Buffer.from(await scanDoc.save()));
+    const scanText = await client.callTool("pdf_extract_text", { path: scanPath });
+    assert.equal(scanText.likelyScanned, true);
+    assert.match(scanText.hint, /read_file/i);
+    assert.equal(textRes.likelyScanned, false);
+    console.log("  PASS extra 3/4: pdf_extract_text likelyScanned detection verified.");
+
+    // Polish test 3: watermark WinAnsi guard rejects unsupported Unicode cleanly
+    const wmErr = await client.request("tools/call", {
+      name: "pdf_watermark",
+      arguments: { path: cleanPath, text: "GİZLİ ŞİRKET 🔒", output_path: path.join(tmpDir, "wm-bad.pdf") },
+    });
+    assert.equal(wmErr.isError, true, "Should reject non-WinAnsi watermark characters cleanly");
+    assert.match(wmErr.content[0].text, /WinAnsi/i);
+    console.log("  PASS extra 4/4: pdf_watermark WinAnsi Unicode guard verified.");
+
+    await client.close();
+    assert.equal(
+      client.badStdoutLines.length,
+      0,
+      `Non-JSON lines polluted MCP stdout: ${JSON.stringify(client.badStdoutLines)}`
+    );
+    console.log("\nALL TESTS PASSED! Zero non-JSON stdout pollution.");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+validatePluginStructure();
+await runMcpTests();

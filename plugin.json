@@ -1,0 +1,30 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "silopdf",
+  "displayName": "SiloPDF",
+  "version": "1.0.0",
+  "description": "100% offline local PDF toolkit for Antigravity — inspect, strip hidden metadata, merge, split, extract pages and text, rotate, watermark, and optimize PDFs without uploading a single byte to the cloud.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Inspect metadata and hidden properties of a local PDF file",
+    "Strip all metadata from my PDF and save a clean privacy-safe copy",
+    "Merge or split local PDF files locally without cloud uploads"
+  ],
+  "author": {
+    "name": "SiloTools",
+    "url": "https://silotools.github.io/"
+  },
+  "homepage": "https://silopdf.netlify.app/",
+  "repository": "https://github.com/SiloTools/silopdf-plugin",
+  "license": "MIT",
+  "keywords": [
+    "pdf",
+    "offline",
+    "privacy",
+    "metadata",
+    "merge",
+    "split",
+    "watermark",
+    "local"
+  ]
+}

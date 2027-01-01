@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "local": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/silopdf-mcp.mjs"
+      ]
+    }
+  }
+}

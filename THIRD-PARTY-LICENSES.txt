@@ -1,0 +1,18 @@
+Third-Party Open Source Licenses — SiloPDF
+
+1. pdf-lib — lib/pdf-lib.min.js
+   Copyright (c) Andrew Dillon and contributors
+   License: MIT License
+   Source: https://github.com/Hopding/pdf-lib
+   Permitted for commercial distribution under MIT.
+
+2. tslib (bundled helper inside pdf-lib)
+   Copyright (c) Microsoft Corporation
+   License: Apache License 2.0
+   Permitted for commercial distribution under Apache-2.0.
+
+3. PDF.js (pdfjs-dist) — lib/pdf.min.mjs, lib/pdf.worker.min.mjs
+   Copyright (c) Mozilla Foundation and contributors
+   License: Apache License 2.0
+   Source: https://github.com/mozilla/pdf.js
+   Permitted for commercial distribution under Apache-2.0.
