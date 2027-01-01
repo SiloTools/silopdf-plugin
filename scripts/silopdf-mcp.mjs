@@ -26,6 +26,7 @@ const SERVER_NAME = "silopdf-local";
 const SERVER_VERSION = "1.0.0";
 const DEFAULT_PROTOCOL_VERSION = "2024-11-05";
 const MAX_INPUT_BYTES = 200 * 1024 * 1024; // 200 MB
+const MAX_MERGE_TOTAL_BYTES = 250 * 1024 * 1024; // 250 MB combined merge cap
 const PT_TO_MM = 25.4 / 72;
 
 const __filename = fileURLToPath(import.meta.url);
@@ -444,6 +445,11 @@ async function handleMerge(args) {
   for (let i = 0; i < args.paths.length; i++) {
     const { absPath, size, bytes } = readPdfBytes(args.paths[i]);
     totalInputBytes += size;
+    if (totalInputBytes > MAX_MERGE_TOTAL_BYTES) {
+      throw new Error(
+        `Combined merge input exceeds maximum allowed size (${Math.round(MAX_MERGE_TOTAL_BYTES / (1024 * 1024))} MB).`
+      );
+    }
     const { doc, encrypted } = await loadPdfDocument(bytes);
     if (encrypted) {
       throw new Error(`Cannot merge encrypted PDF: ${absPath}`);
@@ -726,6 +732,15 @@ async function handleWatermark(args) {
     throw new Error("'opacity' must be a number between 0.01 and 1.0.");
   }
   const color = parseHexColor(args.color_hex ?? "#64748B");
+  if (args.font_size !== undefined) {
+    const fsVal = Number(args.font_size);
+    if (!Number.isFinite(fsVal) || fsVal < 6 || fsVal > 200) {
+      throw new Error("'font_size' must be a finite number between 6 and 200.");
+    }
+  }
+  if (args.rotation_deg !== undefined && !Number.isFinite(Number(args.rotation_deg))) {
+    throw new Error("'rotation_deg' must be a finite number.");
+  }
   const totalPages = doc.getPageCount();
   const targetIndices =
     typeof args.pages === "string" && args.pages.trim() !== ""
