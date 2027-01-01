@@ -23,7 +23,7 @@ console.debug = writeErr;
 console.error = writeErr;
 
 const SERVER_NAME = "silopdf-local";
-const SERVER_VERSION = "1.0.0";
+const SERVER_VERSION = "1.0.1";
 const DEFAULT_PROTOCOL_VERSION = "2024-11-05";
 const MAX_INPUT_BYTES = 200 * 1024 * 1024; // 200 MB
 const MAX_MERGE_TOTAL_BYTES = 250 * 1024 * 1024; // 250 MB combined merge cap
