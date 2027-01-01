@@ -3,9 +3,9 @@ name: silopdf
 description: >-
   100% offline local PDF processing via the bundled silopdf_local MCP server.
   Use whenever the user wants to inspect PDF metadata, strip hidden Info/XMP
-  metadata for privacy, merge, split, extract pages or text, reorder, rotate,
-  watermark, or losslessly optimize local PDF files without uploading anything
-  to the cloud.
+  metadata for privacy, merge, split, extract pages or text, fill AcroForm PDF
+  forms, convert PNG/JPEG images to PDF, reorder, rotate, watermark, or
+  losslessly optimize local PDF files without uploading anything to the cloud.
 ---
 
 # SiloPDF (100% Offline Local PDF Toolkit)
@@ -24,6 +24,9 @@ Use the bundled `silopdf_local` MCP tools for all local PDF tasks. Everything ru
 | Losslessly shrink/clean incremental bloat & orphaned objects | `pdf_compress_optimize` |
 | Add diagonal or footer text watermark | `pdf_watermark` |
 | Extract text page by page from a local PDF | `pdf_extract_text` |
+| Inspect interactive AcroForm fields, types, values & options | `pdf_form_inspect` |
+| Fill AcroForm fields (text, checkbox, dropdown, option list, radio) | `pdf_form_fill` |
+| Convert one or more local PNG/JPEG images into a PDF | `pdf_images_to_pdf` |
 
 ## Workflow & Safety Rules
 
@@ -34,3 +37,4 @@ Use the bundled `silopdf_local` MCP tools for all local PDF tasks. Everything ru
 5. **Respect encrypted PDFs.** If `pdf_inspect` reports `encrypted: true` or a tool errors because a file is password-protected, tell the user clearly rather than attempting brute-force workarounds.
 6. **Zero network guarantee.** Never upload the user's PDF to an external service or web API when fulfilling a SiloPDF request.
 7. **Handle scanned/image-only PDFs gracefully.** If `pdf_extract_text` returns `likelyScanned: true`, tell the user the PDF appears to be a scanned/image-only document and fall back to Antigravity's built-in `read_file` tool (page images) for visual reading instead of claiming the PDF is empty.
+8. **Form filling & images-to-PDF.** Always inspect unknown PDF forms with `pdf_form_inspect` before calling `pdf_form_fill` so exact field names and allowed options are verified. Keep `flatten: false` by default unless the user specifically requests a locked/read-only printable copy (flattening permanently removes editability). `pdf_images_to_pdf` accepts local PNG and JPEG files only (verified via magic bytes).
