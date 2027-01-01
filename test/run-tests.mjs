@@ -373,7 +373,16 @@ async function runMcpTests() {
     });
     assert.equal(wmErr.isError, true, "Should reject non-WinAnsi watermark characters cleanly");
     assert.match(wmErr.content[0].text, /WinAnsi/i);
-    console.log("  PASS extra 4/4: pdf_watermark WinAnsi Unicode guard verified.");
+    console.log("  PASS extra 4/5: pdf_watermark WinAnsi Unicode guard verified.");
+
+    // Hardening test: watermark rejects invalid numeric font_size cleanly
+    const wmSizeErr = await client.request("tools/call", {
+      name: "pdf_watermark",
+      arguments: { path: cleanPath, text: "DRAFT", font_size: -5, output_path: path.join(tmpDir, "wm-size-bad.pdf") },
+    });
+    assert.equal(wmSizeErr.isError, true, "Should reject negative font_size");
+    assert.match(wmSizeErr.content[0].text, /font_size/i);
+    console.log("  PASS extra 5/5: pdf_watermark font_size validation verified.");
 
     await client.close();
     assert.equal(
