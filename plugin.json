@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "silopdf",
   "displayName": "SiloPDF",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "100% offline local PDF toolkit for Antigravity — inspect, strip hidden metadata, merge, split, extract pages and text, rotate, watermark, and optimize PDFs without uploading a single byte to the cloud.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
