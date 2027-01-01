@@ -23,7 +23,7 @@ console.debug = writeErr;
 console.error = writeErr;
 
 const SERVER_NAME = "silopdf-local";
-const SERVER_VERSION = "1.0.1";
+const SERVER_VERSION = "1.1.0";
 const DEFAULT_PROTOCOL_VERSION = "2024-11-05";
 const MAX_INPUT_BYTES = 200 * 1024 * 1024; // 200 MB
 const MAX_MERGE_TOTAL_BYTES = 250 * 1024 * 1024; // 250 MB combined merge cap
@@ -150,7 +150,12 @@ function readPdfBytes(filePath) {
       `File exceeds maximum allowed size (${Math.round(MAX_INPUT_BYTES / (1024 * 1024))} MB): ${absPath}`
     );
   }
-  return { absPath, size: stat.size, bytes: fs.readFileSync(absPath) };
+  const raw = fs.readFileSync(absPath);
+  return {
+    absPath,
+    size: stat.size,
+    bytes: new Uint8Array(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength)),
+  };
 }
 
 function defaultSiblingPath(inputAbsPath, suffix) {
@@ -916,6 +921,386 @@ async function handleExtractText(args) {
   }
 }
 
+function readImageBytes(filePath) {
+  const absPath = resolveUserPath(filePath);
+  if (!fs.existsSync(absPath)) {
+    throw new Error(`Image file not found: ${absPath}`);
+  }
+  const stat = fs.statSync(absPath);
+  if (!stat.isFile()) {
+    throw new Error(`Path is not a regular file: ${absPath}`);
+  }
+  if (stat.size > MAX_INPUT_BYTES) {
+    throw new Error(
+      `Image exceeds maximum allowed size (${Math.round(MAX_INPUT_BYTES / (1024 * 1024))} MB): ${absPath}`
+    );
+  }
+  const raw = fs.readFileSync(absPath);
+  return {
+    absPath,
+    size: stat.size,
+    bytes: new Uint8Array(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength)),
+  };
+}
+
+function detectImageFormat(bytes) {
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return "png";
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return "jpeg";
+  }
+  return null;
+}
+
+function describeFormField(field, pdfLib) {
+  const {
+    PDFTextField,
+    PDFCheckBox,
+    PDFDropdown,
+    PDFOptionList,
+    PDFRadioGroup,
+    PDFButton,
+    PDFSignature,
+  } = pdfLib;
+  const info = {
+    name: field.getName(),
+    type: "unknown",
+    readOnly: Boolean(field.isReadOnly?.()),
+    required: Boolean(field.isRequired?.()),
+    value: null,
+  };
+  if (PDFTextField && field instanceof PDFTextField) {
+    info.type = "text";
+    info.value = field.getText() ?? null;
+    info.maxLength = field.getMaxLength() ?? null;
+    info.multiline = Boolean(field.isMultiline?.());
+  } else if (PDFCheckBox && field instanceof PDFCheckBox) {
+    info.type = "checkbox";
+    info.value = Boolean(field.isChecked());
+  } else if (PDFDropdown && field instanceof PDFDropdown) {
+    info.type = "dropdown";
+    info.options = field.getOptions();
+    const sel = field.getSelected();
+    info.selected = sel;
+    info.value = sel.length === 1 ? sel[0] : sel;
+  } else if (PDFOptionList && field instanceof PDFOptionList) {
+    info.type = "option_list";
+    info.options = field.getOptions();
+    const sel = field.getSelected();
+    info.selected = sel;
+    info.value = sel;
+  } else if (PDFRadioGroup && field instanceof PDFRadioGroup) {
+    info.type = "radio_group";
+    info.options = field.getOptions();
+    info.value = field.getSelected() ?? null;
+  } else if (PDFButton && field instanceof PDFButton) {
+    info.type = "button";
+  } else if (PDFSignature && field instanceof PDFSignature) {
+    info.type = "signature";
+  }
+  return info;
+}
+
+async function handleFormInspect(args) {
+  const { absPath, bytes } = readPdfBytes(args.path);
+  const { doc, encrypted } = await loadPdfDocument(bytes);
+  const pageCount = doc.getPageCount();
+  const pdfLib = loadPdfLib();
+
+  let rawFields = [];
+  try {
+    rawFields = doc.getForm().getFields();
+  } catch {
+    rawFields = [];
+  }
+
+  const fields = rawFields.map((f) => describeFormField(f, pdfLib));
+  return {
+    path: absPath,
+    pageCount,
+    encrypted,
+    hasForm: fields.length > 0,
+    fieldCount: fields.length,
+    fields,
+  };
+}
+
+async function handleFormFill(args) {
+  if (!args.values || typeof args.values !== "object" || Array.isArray(args.values)) {
+    throw new Error("'values' must be a non-empty JSON object mapping field names to values.");
+  }
+  const entries = Object.entries(args.values);
+  if (entries.length === 0) {
+    throw new Error("'values' must include at least one field to fill.");
+  }
+
+  const { absPath, bytes } = readPdfBytes(args.path);
+  const { doc, encrypted } = await loadPdfDocument(bytes);
+  if (encrypted) {
+    throw new Error("Cannot fill form fields in an encrypted PDF without unlocking it first.");
+  }
+
+  const outPath = prepareOutputPath(
+    args.output_path,
+    defaultSiblingPath(absPath, "filled"),
+    Boolean(args.overwrite)
+  );
+
+  const pdfLib = loadPdfLib();
+  const {
+    PDFTextField,
+    PDFCheckBox,
+    PDFDropdown,
+    PDFOptionList,
+    PDFRadioGroup,
+    PDFButton,
+    PDFSignature,
+    StandardFonts,
+  } = pdfLib;
+
+  const form = doc.getForm();
+  const allFields = form.getFields();
+  if (allFields.length === 0) {
+    throw new Error("This PDF does not contain any fillable AcroForm fields.");
+  }
+  const fieldMap = new Map(allFields.map((f) => [f.getName(), f]));
+  const availableNames = Array.from(fieldMap.keys());
+
+  const helvetica = await doc.embedFont(StandardFonts.Helvetica);
+  const filledFields = [];
+
+  for (const [name, val] of entries) {
+    const field = fieldMap.get(name);
+    if (!field) {
+      throw new Error(
+        `Unknown form field '${name}'. Available fields: ${availableNames.join(", ")}.`
+      );
+    }
+
+    if (PDFTextField && field instanceof PDFTextField) {
+      const strVal = val === null || val === undefined ? "" : String(val);
+      for (const ch of strVal) {
+        if (ch === "\n" || ch === "\r" || ch === "\t") continue;
+        try {
+          helvetica.encodeText(ch);
+        } catch {
+          throw new Error(
+            `Value for text field '${name}' contains character '${ch}' unsupported by standard Helvetica WinAnsi encoding. Use ASCII / Latin-1 characters.`
+          );
+        }
+      }
+      field.setText(strVal);
+      filledFields.push({ name, type: "text", value: strVal });
+    } else if (PDFCheckBox && field instanceof PDFCheckBox) {
+      if (typeof val !== "boolean") {
+        throw new Error(`Checkbox field '${name}' requires a boolean value (true or false).`);
+      }
+      if (val) field.check();
+      else field.uncheck();
+      filledFields.push({ name, type: "checkbox", value: val });
+    } else if (PDFDropdown && field instanceof PDFDropdown) {
+      const opts = field.getOptions();
+      const target = Array.isArray(val) ? val.map(String) : [String(val)];
+      for (const t of target) {
+        if (opts.length > 0 && !opts.includes(t)) {
+          throw new Error(
+            `Invalid option '${t}' for dropdown '${name}'. Allowed options: ${opts.join(", ")}.`
+          );
+        }
+      }
+      field.select(target);
+      filledFields.push({ name, type: "dropdown", value: Array.isArray(val) ? target : target[0] });
+    } else if (PDFOptionList && field instanceof PDFOptionList) {
+      const opts = field.getOptions();
+      const target = Array.isArray(val) ? val.map(String) : [String(val)];
+      for (const t of target) {
+        if (opts.length > 0 && !opts.includes(t)) {
+          throw new Error(
+            `Invalid option '${t}' for option list '${name}'. Allowed options: ${opts.join(", ")}.`
+          );
+        }
+      }
+      field.select(target);
+      filledFields.push({ name, type: "option_list", value: target });
+    } else if (PDFRadioGroup && field instanceof PDFRadioGroup) {
+      const opts = field.getOptions();
+      const choice = String(val);
+      if (opts.length > 0 && !opts.includes(choice)) {
+        throw new Error(
+          `Invalid option '${choice}' for radio group '${name}'. Allowed options: ${opts.join(", ")}.`
+        );
+      }
+      field.select(choice);
+      filledFields.push({ name, type: "radio_group", value: choice });
+    } else if (PDFButton && field instanceof PDFButton) {
+      throw new Error(`Field '${name}' is a button and cannot be filled with a value.`);
+    } else if (PDFSignature && field instanceof PDFSignature) {
+      throw new Error(
+        `Field '${name}' is a cryptographic signature field and cannot be populated with plain form filling.`
+      );
+    } else {
+      throw new Error(`Field '${name}' has an unsupported AcroForm field type.`);
+    }
+  }
+
+  try {
+    form.updateFieldAppearances(helvetica);
+  } catch {
+    try {
+      form.updateFieldAppearances();
+    } catch {
+      // Proceed even if an unrelated pre-existing field has a custom appearance stream
+    }
+  }
+
+  const flattened = Boolean(args.flatten);
+  if (flattened) {
+    form.flatten();
+  }
+  const metadataStripped = Boolean(args.strip_metadata);
+  if (metadataStripped) {
+    clearAllMetadata(doc);
+  }
+
+  const outBytes = await doc.save({
+    useObjectStreams: true,
+    updateMetadata: false,
+  });
+  const outSize = writePdfFile(outPath, outBytes);
+
+  return {
+    outputPath: outPath,
+    filledCount: filledFields.length,
+    filledFields,
+    flattened,
+    metadataStripped,
+    outputBytes: outSize,
+  };
+}
+
+async function handleImagesToPdf(args) {
+  if (!Array.isArray(args.image_paths) || args.image_paths.length === 0) {
+    throw new Error("'image_paths' must be a non-empty array of local PNG/JPEG file paths.");
+  }
+  const pageSize = args.page_size ?? "fit";
+  if (pageSize !== "fit" && pageSize !== "a4" && pageSize !== "letter") {
+    throw new Error("'page_size' must be 'fit', 'a4', or 'letter'.");
+  }
+  const marginPt =
+    args.margin_pt !== undefined ? Number(args.margin_pt) : pageSize === "fit" ? 0 : 24;
+  if (!Number.isFinite(marginPt) || marginPt < 0 || marginPt > 144) {
+    throw new Error("'margin_pt' must be a finite number between 0 and 144.");
+  }
+
+  const outPath = prepareOutputPath(args.output_path, null, Boolean(args.overwrite));
+
+  const { PDFDocument } = loadPdfLib();
+  const pdfDoc = await PDFDocument.create({ updateMetadata: false });
+  const images = [];
+  let totalInputBytes = 0;
+
+  const PAGE_SIZES = {
+    a4: { width: 595.28, height: 841.89 },
+    letter: { width: 612, height: 792 },
+  };
+
+  for (const rawPath of args.image_paths) {
+    const { absPath, size, bytes } = readImageBytes(rawPath);
+    totalInputBytes += size;
+    if (totalInputBytes > MAX_MERGE_TOTAL_BYTES) {
+      throw new Error(
+        `Combined image input exceeds maximum allowed size (${Math.round(MAX_MERGE_TOTAL_BYTES / (1024 * 1024))} MB).`
+      );
+    }
+    const fmt = detectImageFormat(bytes);
+    if (!fmt) {
+      throw new Error(
+        `Unsupported image format (only PNG and JPEG are supported offline): ${absPath}`
+      );
+    }
+    const embedded = fmt === "png" ? await pdfDoc.embedPng(bytes) : await pdfDoc.embedJpg(bytes);
+
+    let pw;
+    let ph;
+    let drawX;
+    let drawY;
+    let drawW;
+    let drawH;
+
+    if (pageSize === "fit") {
+      pw = embedded.width + marginPt * 2;
+      ph = embedded.height + marginPt * 2;
+      drawX = marginPt;
+      drawY = marginPt;
+      drawW = embedded.width;
+      drawH = embedded.height;
+    } else {
+      const base = PAGE_SIZES[pageSize];
+      const landscape = embedded.width > embedded.height;
+      pw = landscape ? base.height : base.width;
+      ph = landscape ? base.width : base.height;
+      const availW = Math.max(1, pw - marginPt * 2);
+      const availH = Math.max(1, ph - marginPt * 2);
+      const scale = Math.min(availW / embedded.width, availH / embedded.height);
+      drawW = embedded.width * scale;
+      drawH = embedded.height * scale;
+      drawX = (pw - drawW) / 2;
+      drawY = (ph - drawH) / 2;
+    }
+
+    const page = pdfDoc.addPage([pw, ph]);
+    page.drawImage(embedded, {
+      x: drawX,
+      y: drawY,
+      width: drawW,
+      height: drawH,
+    });
+
+    images.push({
+      path: absPath,
+      format: fmt,
+      widthPx: embedded.width,
+      heightPx: embedded.height,
+      pageWidthPt: round2(pw),
+      pageHeightPt: round2(ph),
+      sizeBytes: size,
+    });
+  }
+
+  const metadataStripped = Boolean(args.strip_metadata);
+  if (metadataStripped) {
+    clearAllMetadata(pdfDoc);
+  }
+
+  const outBytes = await pdfDoc.save({
+    useObjectStreams: true,
+    updateMetadata: false,
+  });
+  const outSize = writePdfFile(outPath, outBytes);
+
+  return {
+    outputPath: outPath,
+    pageCount: pdfDoc.getPageCount(),
+    pageSize,
+    marginPt,
+    totalInputBytes,
+    outputBytes: outSize,
+    metadataStripped,
+    images,
+  };
+}
+
 const TOOLS = [
   {
     name: "pdf_inspect",
@@ -1146,6 +1531,90 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: "pdf_form_inspect",
+    description:
+      "Inspect interactive AcroForm fields in a local PDF offline: field names, types (text, checkbox, dropdown, option_list, radio_group, button, signature), current values, options, and required/readOnly flags.",
+    inputSchema: {
+      type: "object",
+      required: ["path"],
+      additionalProperties: false,
+      properties: {
+        path: { type: "string", description: "Path to the local PDF file." },
+      },
+    },
+  },
+  {
+    name: "pdf_form_fill",
+    description:
+      "Fill interactive AcroForm fields (text, checkbox, dropdown, option_list, radio_group) in a local PDF offline, with optional flattening and metadata stripping.",
+    inputSchema: {
+      type: "object",
+      required: ["path", "values"],
+      additionalProperties: false,
+      properties: {
+        path: { type: "string", description: "Path to the source PDF form file." },
+        values: {
+          type: "object",
+          description: "Object mapping exact field names to values (string for text/radio, boolean for checkbox, string or string[] for dropdown/option_list).",
+        },
+        output_path: {
+          type: "string",
+          description: "Optional output PDF path. Defaults to '<name>.filled.pdf'.",
+        },
+        flatten: {
+          type: "boolean",
+          description: "Flatten form fields into static page content so they become read-only/uneditable (default: false).",
+        },
+        strip_metadata: {
+          type: "boolean",
+          description: "Also strip all metadata from the output PDF (default: false).",
+        },
+        overwrite: {
+          type: "boolean",
+          description: "Allow overwriting an existing output file (default: false).",
+        },
+      },
+    },
+  },
+  {
+    name: "pdf_images_to_pdf",
+    description:
+      "Combine one or more local PNG or JPEG images into a PDF document completely offline. Supports 'fit' (native image dimensions), 'a4', and 'letter' pages with auto-orientation and optional margins.",
+    inputSchema: {
+      type: "object",
+      required: ["image_paths", "output_path"],
+      additionalProperties: false,
+      properties: {
+        image_paths: {
+          type: "array",
+          items: { type: "string" },
+          minItems: 1,
+          description: "Ordered array of local PNG or JPEG image file paths.",
+        },
+        output_path: { type: "string", description: "Destination path for the generated PDF." },
+        page_size: {
+          type: "string",
+          enum: ["fit", "a4", "letter"],
+          description: "Page sizing mode: 'fit' (default), 'a4', or 'letter' (auto-orients landscape).",
+        },
+        margin_pt: {
+          type: "number",
+          minimum: 0,
+          maximum: 144,
+          description: "Margin around each image in points (default: 0 for 'fit', 24 for 'a4'/'letter').",
+        },
+        strip_metadata: {
+          type: "boolean",
+          description: "Strip all metadata from the output PDF (default: false).",
+        },
+        overwrite: {
+          type: "boolean",
+          description: "Allow overwriting an existing output file (default: false).",
+        },
+      },
+    },
+  },
 ];
 
 const TOOL_HANDLERS = {
@@ -1157,6 +1626,9 @@ const TOOL_HANDLERS = {
   pdf_compress_optimize: handleCompressOptimize,
   pdf_watermark: handleWatermark,
   pdf_extract_text: handleExtractText,
+  pdf_form_inspect: handleFormInspect,
+  pdf_form_fill: handleFormFill,
+  pdf_images_to_pdf: handleImagesToPdf,
 };
 
 function sendJson(obj) {
