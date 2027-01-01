@@ -1,40 +1,48 @@
 ---
 name: silopdf
 description: >-
-  100% offline local PDF processing via the bundled silopdf_local MCP server.
-  Use whenever the user wants to inspect PDF metadata, strip hidden Info/XMP
-  metadata for privacy, merge, split, extract pages or text, fill AcroForm PDF
-  forms, convert PNG/JPEG images to PDF, reorder, rotate, watermark, or
-  losslessly optimize local PDF files without uploading anything to the cloud.
+  100% offline local PDF processing via the bundled silopdf_local MCP server
+  (16 tools). Use whenever the user wants to deeply inspect or scrub hidden
+  metadata/EXIF/annotations, scan PDF text for PII leaks, search keywords,
+  extract layout-aware text, render PDF pages to PNG, compress PDFs (lossless
+  or raster JPEG downsampling), unlock/protect encrypted PDFs, merge, split,
+  reorder, rotate, watermark, add page numbers, fill Unicode AcroForm PDFs, or
+  convert PNG/JPEG images to PDF without uploading anything to the cloud.
 ---
 
-# SiloPDF (100% Offline Local PDF Toolkit)
+# SiloPDF v1.2.0 (100% Offline Local PDF Toolkit)
 
-Use the bundled `silopdf_local` MCP tools for all local PDF tasks. Everything runs locally on the user's machine with zero cloud uploads and zero API keys.
+Use the bundled `silopdf_local` MCP tools for all local PDF tasks. Everything runs locally on the user's machine with zero cloud uploads, zero API keys, and zero external `npm install` dependencies.
 
-## Tool Routing
+## Tool Routing (16 Tools)
 
 | User task | MCP tool |
 | --- | --- |
-| Check pages, dimensions, hidden metadata, XMP, or privacy status | `pdf_inspect` |
-| Remove Author/Title/Creator/Producer/dates and XMP `/Metadata` | `pdf_strip_metadata` |
-| Combine 2+ PDFs (optionally with per-file page ranges) | `pdf_merge` |
+| Deep audit of pages, structure, Info/XMP, page XMP, PieceInfo, annotation authors & JPEG EXIF | `pdf_inspect` |
+| Deep in-place metadata & EXIF scrub (preserves bookmarks, forms, links, tags, attachments) | `pdf_strip_metadata` |
+| Scan PDF body text for emails, IBANs, cards, SSNs, Turkish TCKN & API keys (masked previews) | `pdf_pii_scan` |
+| Search keywords/regex and locate exact pages before extracting text | `pdf_search` |
+| Extract text page by page (coordinate-sorted `layout` mode or `raw`) | `pdf_extract_text` |
+| Render PDF pages to PNG offline via bundled PDFium WASM (max 20/call) | `pdf_render_pages` |
+| Unlock owner-locked / password-protected PDFs or encrypt with AES-256 (QPDF WASM) | `pdf_unlock_protect` |
+| Combine 2+ PDFs (with optional per-file page ranges & deep metadata scrub) | `pdf_merge` |
 | Extract specific pages (`"1-3,7"`) or split into fixed chunks (`chunk_size`) | `pdf_split_extract` |
 | Reorder, drop, or rotate pages (`90`, `180`, `270`) | `pdf_reorder_rotate` |
-| Losslessly shrink/clean incremental bloat & orphaned objects | `pdf_compress_optimize` |
-| Add diagonal or footer text watermark | `pdf_watermark` |
-| Extract text page by page from a local PDF | `pdf_extract_text` |
+| Compress in-place: `lossless`, `balanced` (<=1600px, q=75), or `aggressive` (<=1200px, q=55) | `pdf_compress_optimize` |
+| Add diagonal or footer watermark (full Unicode via DejaVu Sans subset) | `pdf_watermark` |
+| Add customizable page numbers (`"{n} / {total}"`, full Unicode) | `pdf_page_numbers` |
 | Inspect interactive AcroForm fields, types, values & options | `pdf_form_inspect` |
-| Fill AcroForm fields (text, checkbox, dropdown, option list, radio) | `pdf_form_fill` |
-| Convert one or more local PNG/JPEG images into a PDF | `pdf_images_to_pdf` |
+| Fill AcroForm fields (full Unicode, optional flatten & deep metadata scrub) | `pdf_form_fill` |
+| Convert PNG/JPEG images to PDF (auto-fixes phone EXIF orientation 2-8) | `pdf_images_to_pdf` |
 
 ## Workflow & Safety Rules
 
-1. **Never overwrite originals silently.** Leave `overwrite` omitted or `false` unless the user explicitly asks to replace an existing file. Default output paths automatically write safe siblings such as `name.clean.pdf`, `name.optimized.pdf`, or `name.watermarked.pdf`.
-2. **Verify privacy claims.** After running `pdf_strip_metadata`, confirm `after.privacyStatus === "clean"` in the returned result (the tool re-inspects the saved PDF automatically) and report which fields were removed.
-3. **Be honest about compression.** `pdf_compress_optimize` performs **lossless** structural rebuild + object-stream compression (removing orphaned objects and incremental edits; it does **not** lossily downsample embedded raster images). If `savedPercent` is small (`<5%`) because the PDF is dominated by already-compressed raster images/scans, state that clearly instead of exaggerating savings.
-4. **Confirm destructive/large batches.** When splitting a large PDF into many chunk files or merging many documents, report the exact output paths and total page count when finished.
-5. **Respect encrypted PDFs.** If `pdf_inspect` reports `encrypted: true` or a tool errors because a file is password-protected, tell the user clearly rather than attempting brute-force workarounds.
-6. **Zero network guarantee.** Never upload the user's PDF to an external service or web API when fulfilling a SiloPDF request.
-7. **Handle scanned/image-only PDFs gracefully.** If `pdf_extract_text` returns `likelyScanned: true`, tell the user the PDF appears to be a scanned/image-only document and fall back to Antigravity's built-in `read_file` tool (page images) for visual reading instead of claiming the PDF is empty.
-8. **Form filling & images-to-PDF.** Always inspect unknown PDF forms with `pdf_form_inspect` before calling `pdf_form_fill` so exact field names and allowed options are verified. Keep `flatten: false` by default unless the user specifically requests a locked/read-only printable copy (flattening permanently removes editability). `pdf_images_to_pdf` accepts local PNG and JPEG files only (verified via magic bytes).
+1. **Never overwrite originals silently.** Leave `overwrite` omitted or `false` unless the user explicitly asks to replace an existing file.
+2. **Save context tokens on long PDFs.** Call `pdf_search` first to locate exact pages, then call `pdf_extract_text` with `pages` instead of dumping 50k chars of irrelevant pages.
+3. **Handle scanned/visual PDFs directly.** If `pdf_extract_text` returns `likelyScanned: true`, call `pdf_render_pages` (e.g., `dpi: 150`, target pages) and visually inspect the output PNGs with `read_file`.
+4. **Verify deep privacy claims.** After `pdf_strip_metadata`, confirm `after.privacyStatus === "clean"` and report `scrubStats` plus preserved structure (`preservedOutlines`, `preservedFormFields`). If sharing sensitive docs, suggest running `pdf_pii_scan` as well to catch body-text leaks.
+5. **Be honest about compression modes.** `lossless` preserves embedded images untouched; use `balanced` or `aggressive` when the user wants genuine size reduction on image-heavy/scanned PDFs, and report exact byte/percent savings.
+6. **Password-protected PDFs.** Owner-password-locked PDFs unlock automatically via bundled QPDF WASM. For user-password-protected PDFs, pass the user's `password` argument (never attempt brute-force guessing).
+7. **Zero network guarantee.** Never upload the user's PDF to an external service or web API when fulfilling a SiloPDF request.
+8. **Input & memory guardrails.** Single files are capped at 100 MB (150 MB combined merge cap) to prevent local V8 memory exhaustion; advise splitting larger PDFs first.
+9. **Form filling & images-to-PDF.** Always inspect unknown forms with `pdf_form_inspect` before calling `pdf_form_fill`. Full Unicode (Turkish, Cyrillic, Greek, Latin-Ext, symbols) is supported automatically via bundled DejaVu Sans subset. `pdf_images_to_pdf` fixes sideways phone JPEG EXIF orientations (2–8) automatically.

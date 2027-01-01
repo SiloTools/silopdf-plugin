@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 /**
- * SiloPDF Local MCP Server (100% Offline, Zero Dependencies)
+ * SiloPDF Local MCP Server v1.2.0 (100% Offline, Zero External npm Install)
  * Communicates via newline-delimited JSON-RPC 2.0 over stdio.
- * Zero network imports, zero subprocess imports, zero external npm packages.
+ * Zero network imports, zero subprocess imports, zero external packages required.
  */
 
 import fs from "node:fs";
 import path from "node:path";
+import zlib from "node:zlib";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createInterface } from "node:readline";
@@ -23,10 +24,11 @@ console.debug = writeErr;
 console.error = writeErr;
 
 const SERVER_NAME = "silopdf-local";
-const SERVER_VERSION = "1.1.0";
+const SERVER_VERSION = "1.2.0";
 const DEFAULT_PROTOCOL_VERSION = "2024-11-05";
-const MAX_INPUT_BYTES = 200 * 1024 * 1024; // 200 MB
-const MAX_MERGE_TOTAL_BYTES = 250 * 1024 * 1024; // 250 MB combined merge cap
+const MAX_INPUT_BYTES = 100 * 1024 * 1024; // 100 MB (guards V8 heap during pdf-lib parsing)
+const MAX_MERGE_TOTAL_BYTES = 150 * 1024 * 1024; // 150 MB combined merge cap
+const MAX_RENDER_PAGES_PER_CALL = 20;
 const PT_TO_MM = 25.4 / 72;
 
 const __filename = fileURLToPath(import.meta.url);
@@ -35,18 +37,70 @@ const LIB_DIR = path.resolve(__dirname, "..", "lib");
 
 let cachedPdfLib = null;
 let cachedPdfJs = null;
+let cachedFontkit = null;
+let cachedUnicodeFontBytes = null;
+let cachedJpegJs = null;
+let cachedQpdf = null;
+let cachedPdfium = null;
+let qpdfSeq = 0;
+let qpdfLastErr = "";
 
 const require = createRequire(import.meta.url);
 
+// ---------------------------------------------------------------------------
+// Lazy Loaders (100% Offline from ./lib)
+// ---------------------------------------------------------------------------
+
 function loadPdfLib() {
   if (cachedPdfLib) return cachedPdfLib;
-  const bundlePath = path.join(LIB_DIR, "pdf-lib.min.js");
-  const mod = require(bundlePath);
+  const mod = require(path.join(LIB_DIR, "pdf-lib.min.js"));
   if (!mod || !mod.PDFDocument) {
     throw new Error("Failed to initialize bundled pdf-lib.");
   }
   cachedPdfLib = mod;
   return cachedPdfLib;
+}
+
+function loadFontkit() {
+  if (cachedFontkit) return cachedFontkit;
+  cachedFontkit = require(path.join(LIB_DIR, "fontkit.umd.min.js"));
+  return cachedFontkit;
+}
+
+function loadUnicodeFontBytes() {
+  if (cachedUnicodeFontBytes) return cachedUnicodeFontBytes;
+  cachedUnicodeFontBytes = fs.readFileSync(path.join(LIB_DIR, "fonts", "DejaVuSans.ttf"));
+  return cachedUnicodeFontBytes;
+}
+
+function loadJpegJs() {
+  if (cachedJpegJs) return cachedJpegJs;
+  cachedJpegJs = require(path.join(LIB_DIR, "jpeg-js"));
+  return cachedJpegJs;
+}
+
+async function loadQpdf() {
+  if (cachedQpdf) return cachedQpdf;
+  const createQpdf = require(path.join(LIB_DIR, "qpdf", "qpdf.js"));
+  const wasmBinary = fs.readFileSync(path.join(LIB_DIR, "qpdf", "qpdf.wasm"));
+  cachedQpdf = await createQpdf({
+    wasmBinary,
+    noInitialRun: true,
+    print: (line) => writeErr("[qpdf]", line),
+    printErr: (line) => {
+      qpdfLastErr = `${qpdfLastErr ? `${qpdfLastErr}\n` : ""}${line}`;
+      writeErr("[qpdf]", line);
+    },
+  });
+  return cachedQpdf;
+}
+
+async function loadPdfium() {
+  if (cachedPdfium) return cachedPdfium;
+  const pdfiumMod = await import(pathToFileURL(path.join(LIB_DIR, "pdfium", "index.esm.js")).href);
+  const wasmBinary = fs.readFileSync(path.join(LIB_DIR, "pdfium", "pdfium.wasm"));
+  cachedPdfium = await pdfiumMod.PDFiumLibrary.init({ wasmBinary });
+  return cachedPdfium;
 }
 
 function ensurePdfJsPolyfills() {
@@ -129,6 +183,10 @@ async function loadPdfJs() {
   return cachedPdfJs;
 }
 
+// ---------------------------------------------------------------------------
+// File, Math, Color, PNG Helpers
+// ---------------------------------------------------------------------------
+
 function resolveUserPath(filePath) {
   if (typeof filePath !== "string" || filePath.trim() === "") {
     throw new Error("Path must be a non-empty string.");
@@ -147,7 +205,29 @@ function readPdfBytes(filePath) {
   }
   if (stat.size > MAX_INPUT_BYTES) {
     throw new Error(
-      `File exceeds maximum allowed size (${Math.round(MAX_INPUT_BYTES / (1024 * 1024))} MB): ${absPath}`
+      `File exceeds maximum allowed size (${Math.round(MAX_INPUT_BYTES / (1024 * 1024))} MB) to protect local memory: ${absPath}. Split the PDF into smaller parts first.`
+    );
+  }
+  const raw = fs.readFileSync(absPath);
+  return {
+    absPath,
+    size: stat.size,
+    bytes: new Uint8Array(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength)),
+  };
+}
+
+function readImageBytes(filePath) {
+  const absPath = resolveUserPath(filePath);
+  if (!fs.existsSync(absPath)) {
+    throw new Error(`Image file not found: ${absPath}`);
+  }
+  const stat = fs.statSync(absPath);
+  if (!stat.isFile()) {
+    throw new Error(`Path is not a regular file: ${absPath}`);
+  }
+  if (stat.size > MAX_INPUT_BYTES) {
+    throw new Error(
+      `Image exceeds maximum allowed size (${Math.round(MAX_INPUT_BYTES / (1024 * 1024))} MB): ${absPath}`
     );
   }
   const raw = fs.readFileSync(absPath);
@@ -270,8 +350,574 @@ function parseHexColor(hex) {
   };
 }
 
-function inspectLoadedDoc(pdfDoc, absPath, fileSize, isEncrypted = false) {
-  const { PDFName } = loadPdfLib();
+function detectImageFormat(bytes) {
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return "png";
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return "jpeg";
+  }
+  return null;
+}
+
+// Pure-JS RGBA -> PNG encoder using node:zlib (zero extra deps)
+const CRC_TABLE = new Uint32Array(256);
+for (let n = 0; n < 256; n++) {
+  let c = n;
+  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  CRC_TABLE[n] = c >>> 0;
+}
+
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type, data) {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const typeBuf = Buffer.from(type, "ascii");
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+  return Buffer.concat([len, typeBuf, data, crc]);
+}
+
+function encodeRgbaToPng(rgba, width, height) {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // RGBA
+  ihdr[10] = 0; // compression
+  ihdr[11] = 0; // filter
+  ihdr[12] = 0; // interlace
+
+  const stride = width * 4;
+  const raw = Buffer.alloc((stride + 1) * height);
+  for (let y = 0; y < height; y++) {
+    const dstRow = y * (stride + 1);
+    raw[dstRow] = 0; // filter type None
+    const srcStart = y * stride;
+    raw.set(rgba.subarray(srcStart, srcStart + stride), dstRow + 1);
+  }
+
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", zlib.deflateSync(raw, { level: 6 })),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+// ---------------------------------------------------------------------------
+// JPEG Metadata Scrubber, EXIF Orientation Fixer & Bilinear Downscaler
+// ---------------------------------------------------------------------------
+
+function inspectJpegMetadataSegments(jpegBytes) {
+  const found = new Set();
+  if (jpegBytes.length < 4 || jpegBytes[0] !== 0xff || jpegBytes[1] !== 0xd8) {
+    return [];
+  }
+  let pos = 2;
+  while (pos + 1 < jpegBytes.length) {
+    if (jpegBytes[pos] !== 0xff) break;
+    while (pos < jpegBytes.length && jpegBytes[pos] === 0xff) pos++;
+    if (pos >= jpegBytes.length) break;
+    const marker = jpegBytes[pos++];
+    if (marker === 0xd9 || marker === 0xda) break; // EOI or SOS
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue; // standalone
+    if (pos + 1 >= jpegBytes.length) break;
+    const segLen = (jpegBytes[pos] << 8) | jpegBytes[pos + 1];
+    if (segLen < 2 || pos + segLen > jpegBytes.length) break;
+
+    if (marker === 0xe1) found.add("EXIF/XMP (APP1)");
+    else if (marker === 0xed) found.add("IPTC (APP13)");
+    else if (marker === 0xfe) found.add("Comment (COM)");
+    pos += segLen;
+  }
+  return Array.from(found);
+}
+
+function stripJpegMetadataSegments(jpegBytes) {
+  if (jpegBytes.length < 4 || jpegBytes[0] !== 0xff || jpegBytes[1] !== 0xd8) {
+    return { bytes: jpegBytes, stripped: false, removedSegments: [] };
+  }
+  const chunks = [jpegBytes.subarray(0, 2)]; // SOI
+  const removed = new Set();
+  let pos = 2;
+
+  while (pos + 1 < jpegBytes.length) {
+    const markerStart = pos;
+    if (jpegBytes[pos] !== 0xff) {
+      chunks.push(jpegBytes.subarray(pos));
+      break;
+    }
+    while (pos < jpegBytes.length && jpegBytes[pos] === 0xff) pos++;
+    if (pos >= jpegBytes.length) {
+      chunks.push(jpegBytes.subarray(markerStart));
+      break;
+    }
+    const marker = jpegBytes[pos++];
+    if (marker === 0xda || marker === 0xd9) {
+      // SOS or EOI: copy rest of stream untouched
+      chunks.push(jpegBytes.subarray(markerStart));
+      break;
+    }
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      chunks.push(jpegBytes.subarray(markerStart, pos));
+      continue;
+    }
+    if (pos + 1 >= jpegBytes.length) {
+      chunks.push(jpegBytes.subarray(markerStart));
+      break;
+    }
+    const segLen = (jpegBytes[pos] << 8) | jpegBytes[pos + 1];
+    const segEnd = pos + segLen;
+    if (segLen < 2 || segEnd > jpegBytes.length) {
+      chunks.push(jpegBytes.subarray(markerStart));
+      break;
+    }
+
+    if (marker === 0xe1 || marker === 0xed || marker === 0xfe) {
+      if (marker === 0xe1) removed.add("EXIF/XMP (APP1)");
+      else if (marker === 0xed) removed.add("IPTC (APP13)");
+      else removed.add("Comment (COM)");
+    } else {
+      chunks.push(jpegBytes.subarray(markerStart, segEnd));
+    }
+    pos = segEnd;
+  }
+
+  if (removed.size === 0) {
+    return { bytes: jpegBytes, stripped: false, removedSegments: [] };
+  }
+  const totalLen = chunks.reduce((s, c) => s + c.length, 0);
+  const out = new Uint8Array(totalLen);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.length;
+  }
+  return { bytes: out, stripped: true, removedSegments: Array.from(removed) };
+}
+
+function parseJpegExifOrientation(jpegBytes) {
+  if (jpegBytes.length < 4 || jpegBytes[0] !== 0xff || jpegBytes[1] !== 0xd8) {
+    return 1;
+  }
+  let pos = 2;
+  while (pos + 1 < jpegBytes.length) {
+    if (jpegBytes[pos] !== 0xff) break;
+    while (pos < jpegBytes.length && jpegBytes[pos] === 0xff) pos++;
+    if (pos >= jpegBytes.length) break;
+    const marker = jpegBytes[pos++];
+    if (marker === 0xda || marker === 0xd9) break;
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+    if (pos + 1 >= jpegBytes.length) break;
+    const segLen = (jpegBytes[pos] << 8) | jpegBytes[pos + 1];
+    if (segLen < 2 || pos + segLen > jpegBytes.length) break;
+
+    if (marker === 0xe1 && segLen >= 16) {
+      const start = pos + 2;
+      // Check "Exif\0\0"
+      if (
+        jpegBytes[start] === 0x45 &&
+        jpegBytes[start + 1] === 0x78 &&
+        jpegBytes[start + 2] === 0x69 &&
+        jpegBytes[start + 3] === 0x66 &&
+        jpegBytes[start + 4] === 0x00 &&
+        jpegBytes[start + 5] === 0x00
+      ) {
+        const tiff = start + 6;
+        const view = new DataView(jpegBytes.buffer, jpegBytes.byteOffset + tiff, segLen - 8);
+        if (view.byteLength < 8) return 1;
+        const byteOrder = view.getUint16(0, false);
+        const littleEndian = byteOrder === 0x4949;
+        if (!littleEndian && byteOrder !== 0x4d4d) return 1;
+        if (view.getUint16(2, littleEndian) !== 42) return 1;
+        const ifdOffset = view.getUint32(4, littleEndian);
+        if (ifdOffset + 2 > view.byteLength) return 1;
+        const entries = view.getUint16(ifdOffset, littleEndian);
+        for (let i = 0; i < entries; i++) {
+          const entryOff = ifdOffset + 2 + i * 12;
+          if (entryOff + 12 > view.byteLength) break;
+          const tag = view.getUint16(entryOff, littleEndian);
+          if (tag === 0x0112) {
+            const val = view.getUint16(entryOff + 8, littleEndian);
+            return val >= 1 && val <= 8 ? val : 1;
+          }
+        }
+      }
+    }
+    pos += segLen;
+  }
+  return 1;
+}
+
+function applyExifOrientationRgba(src, w, h, orientation) {
+  const swap = orientation >= 5 && orientation <= 8;
+  const dw = swap ? h : w;
+  const dh = swap ? w : h;
+  const dst = new Uint8Array(dw * dh * 4);
+
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let nx = x;
+      let ny = y;
+      switch (orientation) {
+        case 2: nx = w - 1 - x; ny = y; break;
+        case 3: nx = w - 1 - x; ny = h - 1 - y; break;
+        case 4: nx = x; ny = h - 1 - y; break;
+        case 5: nx = y; ny = x; break;
+        case 6: nx = h - 1 - y; ny = x; break;
+        case 7: nx = h - 1 - y; ny = w - 1 - x; break;
+        case 8: nx = y; ny = w - 1 - x; break;
+        default: break;
+      }
+      const si = (y * w + x) * 4;
+      const di = (ny * dw + nx) * 4;
+      dst[di] = src[si];
+      dst[di + 1] = src[si + 1];
+      dst[di + 2] = src[si + 2];
+      dst[di + 3] = src[si + 3];
+    }
+  }
+  return { data: dst, width: dw, height: dh };
+}
+
+function normalizeJpegOrientation(jpegBytes, stripExif = false) {
+  const orientation = parseJpegExifOrientation(jpegBytes);
+  if (orientation >= 2 && orientation <= 8) {
+    const jpeg = loadJpegJs();
+    const decoded = jpeg.decode(jpegBytes, { useTArray: true, maxMemoryUsageInMB: 256 });
+    const oriented = applyExifOrientationRgba(decoded.data, decoded.width, decoded.height, orientation);
+    const reencoded = jpeg.encode(
+      { data: oriented.data, width: oriented.width, height: oriented.height },
+      92
+    );
+    return {
+      bytes: new Uint8Array(reencoded.data),
+      orientation,
+      orientationFixed: true,
+      metadataStripped: true,
+    };
+  }
+  if (stripExif) {
+    const scrubbed = stripJpegMetadataSegments(jpegBytes);
+    return {
+      bytes: scrubbed.bytes,
+      orientation,
+      orientationFixed: false,
+      metadataStripped: scrubbed.stripped,
+    };
+  }
+  return { bytes: jpegBytes, orientation, orientationFixed: false, metadataStripped: false };
+}
+
+function resizeRgbaBilinear(src, srcW, srcH, dstW, dstH) {
+  const dst = new Uint8Array(dstW * dstH * 4);
+  const xRatio = srcW / dstW;
+  const yRatio = srcH / dstH;
+  for (let y = 0; y < dstH; y++) {
+    const sy = Math.min(srcH - 1, (y + 0.5) * yRatio - 0.5);
+    const y0 = Math.max(0, Math.floor(sy));
+    const y1 = Math.min(srcH - 1, y0 + 1);
+    const fy = Math.max(0, sy - y0);
+    for (let x = 0; x < dstW; x++) {
+      const sx = Math.min(srcW - 1, (x + 0.5) * xRatio - 0.5);
+      const x0 = Math.max(0, Math.floor(sx));
+      const x1 = Math.min(srcW - 1, x0 + 1);
+      const fx = Math.max(0, sx - x0);
+      const i00 = (y0 * srcW + x0) * 4;
+      const i10 = (y0 * srcW + x1) * 4;
+      const i01 = (y1 * srcW + x0) * 4;
+      const i11 = (y1 * srcW + x1) * 4;
+      const di = (y * dstW + x) * 4;
+      for (let c = 0; c < 3; c++) {
+        const top = src[i00 + c] * (1 - fx) + src[i10 + c] * fx;
+        const bot = src[i01 + c] * (1 - fx) + src[i11 + c] * fx;
+        dst[di + c] = Math.round(top * (1 - fy) + bot * fy);
+      }
+      dst[di + 3] = 255;
+    }
+  }
+  return dst;
+}
+
+// ---------------------------------------------------------------------------
+// QPDF-WASM Decrypt / Encrypt Helpers
+// ---------------------------------------------------------------------------
+
+async function runQpdf(inputBytes, buildArgs) {
+  const qpdf = await loadQpdf();
+  const id = ++qpdfSeq;
+  const inFile = `/in_${id}.pdf`;
+  const outFile = `/out_${id}.pdf`;
+  qpdfLastErr = "";
+  try {
+    qpdf.FS.writeFile(inFile, inputBytes);
+    const args = buildArgs(inFile, outFile);
+    const rc = qpdf.callMain(args);
+    let outExists = false;
+    try {
+      qpdf.FS.stat(outFile);
+      outExists = true;
+    } catch {
+      outExists = false;
+    }
+    if ((rc === 0 || rc === 3) && outExists) {
+      const rawOut = qpdf.FS.readFile(outFile);
+      return new Uint8Array(rawOut.slice());
+    }
+    const detail = qpdfLastErr.trim() || `qpdf exited with code ${rc}`;
+    throw new Error(detail);
+  } finally {
+    try { qpdf.FS.unlink(inFile); } catch {}
+    try { qpdf.FS.unlink(outFile); } catch {}
+  }
+}
+
+async function decryptPdfBytesWithQpdf(bytes, password = "") {
+  try {
+    return await runQpdf(bytes, (inFile, outFile) => [
+      `--password=${password ?? ""}`,
+      "--decrypt",
+      inFile,
+      outFile,
+    ]);
+  } catch (err) {
+    const msg = String(err?.message ?? err);
+    if (/invalid password/i.test(msg)) {
+      throw new Error(
+        password
+          ? "Invalid password for encrypted PDF."
+          : "This PDF is password-protected. Provide the 'password' argument to unlock it locally."
+      );
+    }
+    throw new Error(`Failed to unlock encrypted PDF offline: ${msg}`);
+  }
+}
+
+async function loadPdfDocument(bytes, options = {}) {
+  const { password = "", allowEncryptedFallback = false } = options;
+  const { PDFDocument } = loadPdfLib();
+  try {
+    const doc = await PDFDocument.load(bytes, { updateMetadata: false });
+    return { doc, bytes, encrypted: false, unlockedWithQpdf: false };
+  } catch (err) {
+    const msg = String(err?.message ?? err);
+    if (!/encrypt/i.test(msg)) {
+      throw err;
+    }
+    // Attempt automatic offline decryption (handles owner-locked PDFs with empty password,
+    // and user-password-protected PDFs when password is supplied)
+    try {
+      const decryptedBytes = await decryptPdfBytesWithQpdf(bytes, password ?? "");
+      const doc = await PDFDocument.load(decryptedBytes, { updateMetadata: false });
+      return { doc, bytes: decryptedBytes, encrypted: true, unlockedWithQpdf: true };
+    } catch (unlockErr) {
+      if (allowEncryptedFallback) {
+        const doc = await PDFDocument.load(bytes, {
+          ignoreEncryption: true,
+          updateMetadata: false,
+        });
+        return { doc, bytes, encrypted: true, unlockedWithQpdf: false, unlockError: unlockErr.message };
+      }
+      throw unlockErr;
+    }
+  }
+}
+
+async function prepareReadablePdfBytes(bytes, password = "") {
+  const { PDFDocument } = loadPdfLib();
+  try {
+    await PDFDocument.load(bytes, { updateMetadata: false });
+    return { bytes, wasEncrypted: false };
+  } catch (err) {
+    const msg = String(err?.message ?? err);
+    if (/encrypt/i.test(msg)) {
+      const dec = await decryptPdfBytesWithQpdf(bytes, password ?? "");
+      return { bytes: dec, wasEncrypted: true };
+    }
+    // Non-encryption error: let downstream PDF.js / PDFium handle or report cleanly
+    return { bytes, wasEncrypted: false };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Unicode Font Helper
+// ---------------------------------------------------------------------------
+
+function needsUnicodeFont(pdfLibFont, text) {
+  for (const ch of text) {
+    if (ch === "\n" || ch === "\r" || ch === "\t") continue;
+    try {
+      pdfLibFont.encodeText(ch);
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function embedUnicodeFont(doc) {
+  doc.registerFontkit(loadFontkit());
+  return doc.embedFont(loadUnicodeFontBytes(), { subset: true });
+}
+
+// ---------------------------------------------------------------------------
+// Deep Privacy Inspection & In-Place Scrubbing
+// ---------------------------------------------------------------------------
+
+const ANNOTATION_PRIVACY_KEYS = ["T", "Subj", "CreationDate", "M"];
+
+function isRawJpegImageStream(obj, pdfLib) {
+  const { PDFRawStream, PDFName, PDFArray } = pdfLib;
+  if (!(obj instanceof PDFRawStream)) return false;
+  const subtype = obj.dict.get(PDFName.of("Subtype"));
+  if (subtype !== PDFName.of("Image")) return false;
+  const filter = obj.dict.get(PDFName.of("Filter"));
+  if (filter === PDFName.of("DCTDecode")) return true;
+  if (filter instanceof PDFArray && filter.size() === 1 && filter.get(0) === PDFName.of("DCTDecode")) {
+    return true;
+  }
+  return false;
+}
+
+function getStructureSummary(pdfDoc, pdfLib) {
+  const { PDFName, PDFArray } = pdfLib;
+  let hasOutlines = false;
+  try {
+    const outlines = pdfDoc.catalog.lookup(PDFName.of("Outlines"));
+    if (outlines) hasOutlines = true;
+  } catch {}
+
+  let formFieldCount = 0;
+  try {
+    formFieldCount = pdfDoc.getForm().getFields().length;
+  } catch {}
+
+  let hasAttachments = false;
+  try {
+    const names = pdfDoc.catalog.lookup(PDFName.of("Names"));
+    if (names && typeof names.has === "function" && names.has(PDFName.of("EmbeddedFiles"))) {
+      hasAttachments = true;
+    }
+    const af = pdfDoc.catalog.lookup(PDFName.of("AF"));
+    if (af instanceof PDFArray && af.size() > 0) hasAttachments = true;
+  } catch {}
+
+  let hasStructTree = false;
+  try {
+    if (pdfDoc.catalog.has(PDFName.of("StructTreeRoot"))) hasStructTree = true;
+  } catch {}
+
+  return { hasOutlines, formFieldCount, hasAttachments, hasStructTree };
+}
+
+function scanDeepPrivacy(pdfDoc, pdfLib) {
+  const { PDFName, PDFDict, PDFArray } = pdfLib;
+  let pageMetadataCount = 0;
+  let pieceInfoCount = 0;
+  let annotationMetadataCount = 0;
+  let imageMetadataCount = 0;
+  const imageMetadataTypes = new Set();
+  const annotationKeysFound = new Set();
+
+  if (pdfDoc.catalog.has(PDFName.of("PieceInfo"))) {
+    pieceInfoCount++;
+  }
+
+  for (const page of pdfDoc.getPages()) {
+    if (page.node.has(PDFName.of("Metadata"))) pageMetadataCount++;
+    if (page.node.has(PDFName.of("PieceInfo"))) pieceInfoCount++;
+
+    const annots = page.node.lookup(PDFName.of("Annots"));
+    if (annots instanceof PDFArray) {
+      for (let i = 0; i < annots.size(); i++) {
+        const annot = pdfDoc.context.lookup(annots.get(i));
+        if (!(annot instanceof PDFDict)) continue;
+        const subtype = annot.get(PDFName.of("Subtype"));
+        if (subtype === PDFName.of("Widget")) continue; // Preserve AcroForm widgets
+        let hit = false;
+        for (const k of ANNOTATION_PRIVACY_KEYS) {
+          if (annot.has(PDFName.of(k))) {
+            hit = true;
+            annotationKeysFound.add(k);
+          }
+        }
+        if (hit) annotationMetadataCount++;
+      }
+    }
+  }
+
+  // Check indirect objects for additional PieceInfo or embedded JPEG EXIF/XMP/IPTC/COM
+  for (const [, obj] of pdfDoc.context.enumerateIndirectObjects()) {
+    if (obj instanceof PDFDict) {
+      if (obj.has(PDFName.of("PieceInfo"))) {
+        // Avoid double-counting catalog/pages if already counted? Keep exact distinct check via Set?
+      }
+    }
+    if (isRawJpegImageStream(obj, pdfLib)) {
+      const segs = inspectJpegMetadataSegments(obj.contents);
+      if (segs.length > 0) {
+        imageMetadataCount++;
+        for (const s of segs) imageMetadataTypes.add(s);
+      }
+    }
+  }
+
+  // Accurate unique PieceInfo count across indirect dicts + catalog
+  const pieceInfoDicts = new Set();
+  if (pdfDoc.catalog.has(PDFName.of("PieceInfo"))) pieceInfoDicts.add(pdfDoc.catalog);
+  for (const [, obj] of pdfDoc.context.enumerateIndirectObjects()) {
+    if (obj instanceof PDFDict && obj.has(PDFName.of("PieceInfo"))) {
+      pieceInfoDicts.add(obj);
+    }
+  }
+  pieceInfoCount = pieceInfoDicts.size;
+
+  return {
+    pageMetadataCount,
+    pieceInfoCount,
+    annotationMetadataCount,
+    annotationKeysFound: Array.from(annotationKeysFound),
+    imageMetadataCount,
+    imageMetadataTypes: Array.from(imageMetadataTypes),
+  };
+}
+
+function inspectLoadedDoc(pdfDoc, absPath, fileSize, isEncrypted = false, unlockError = null) {
+  if (isEncrypted && unlockError) {
+    let pageCount = null;
+    try { pageCount = pdfDoc.getPageCount(); } catch {}
+    return {
+      path: absPath,
+      sizeBytes: fileSize,
+      pageCount,
+      encrypted: true,
+      locked: true,
+      privacyStatus: "unknown_encrypted",
+      unlockNote: unlockError,
+      exposedFields: [],
+      pages: [],
+    };
+  }
+  const pdfLib = loadPdfLib();
+  const { PDFName } = pdfLib;
   const pages = pdfDoc.getPages().map((page, idx) => {
     const { width, height } = page.getSize();
     const rotation = ((page.getRotation().angle % 360) + 360) % 360;
@@ -308,17 +954,22 @@ function inspectLoadedDoc(pdfDoc, absPath, fileSize, isEncrypted = false) {
   };
 
   const hasXmpMetadata = pdfDoc.catalog.has(PDFName.of("Metadata"));
+  const deepPrivacyFindings = scanDeepPrivacy(pdfDoc, pdfLib);
+  const structure = getStructureSummary(pdfDoc, pdfLib);
+
   const exposedFields = Object.entries(metadata)
     .filter(([, v]) => v !== null)
     .map(([k]) => k);
   if (infoKeys.length > 0 && exposedFields.length === 0) {
     exposedFields.push(...infoKeys);
   }
-  if (hasXmpMetadata) {
-    exposedFields.push("xmpMetadata");
-  }
+  if (hasXmpMetadata) exposedFields.push("xmpMetadata");
+  if (deepPrivacyFindings.pageMetadataCount > 0) exposedFields.push("pageXmpMetadata");
+  if (deepPrivacyFindings.pieceInfoCount > 0) exposedFields.push("pieceInfo");
+  if (deepPrivacyFindings.annotationMetadataCount > 0) exposedFields.push("annotationAuthors");
+  if (deepPrivacyFindings.imageMetadataCount > 0) exposedFields.push("embeddedImageExifXmp");
 
-  return {
+  const result = {
     path: absPath,
     sizeBytes: fileSize,
     pageCount: pages.length,
@@ -326,85 +977,305 @@ function inspectLoadedDoc(pdfDoc, absPath, fileSize, isEncrypted = false) {
     metadata,
     infoDictionaryKeys: infoKeys,
     hasXmpMetadata,
+    deepPrivacyFindings,
+    structure,
     exposedFields,
     privacyStatus: exposedFields.length === 0 ? "clean" : "metadata_exposed",
     pages,
   };
+  if (unlockError) {
+    result.unlockNote = unlockError;
+  }
+  return result;
 }
 
-function clearAllMetadata(pdfDoc) {
-  const { PDFName } = loadPdfLib();
-  // Remove catalog XMP metadata stream
+function scrubDocMetadataInPlace(pdfDoc, options = {}) {
+  const {
+    stripAnnotationAuthors = true,
+    stripImageMetadata = true,
+  } = options;
+  const pdfLib = loadPdfLib();
+  const { PDFName, PDFDict, PDFArray } = pdfLib;
+  let removedPageMetadata = 0;
+  let removedPieceInfo = 0;
+  let removedAnnotationMeta = 0;
+  let scrubbedImages = 0;
+
+  // 1. Catalog XMP /Metadata
   if (pdfDoc.catalog.has(PDFName.of("Metadata"))) {
+    const ref = pdfDoc.catalog.get(PDFName.of("Metadata"));
     pdfDoc.catalog.delete(PDFName.of("Metadata"));
+    try {
+      if (ref && typeof ref === "object" && "objectNumber" in ref) {
+        pdfDoc.context.delete(ref);
+      }
+    } catch {}
   }
-  // Remove trailer /Info reference and delete the underlying indirect object if present
+
+  // 2. Trailer /Info
   const infoRef = pdfDoc.context.trailerInfo?.Info;
   if (infoRef) {
     try {
       if (typeof infoRef === "object" && "objectNumber" in infoRef) {
         pdfDoc.context.delete(infoRef);
       }
-    } catch {
-      // Ignore if already removed or direct object
-    }
+    } catch {}
     delete pdfDoc.context.trailerInfo.Info;
+  }
+
+  // 3. Catalog /PieceInfo
+  if (pdfDoc.catalog.has(PDFName.of("PieceInfo"))) {
+    pdfDoc.catalog.delete(PDFName.of("PieceInfo"));
+    removedPieceInfo++;
+  }
+
+  // 4. Pages: /Metadata, /PieceInfo, and non-Widget annotation author/timestamp keys
+  for (const page of pdfDoc.getPages()) {
+    if (page.node.has(PDFName.of("Metadata"))) {
+      page.node.delete(PDFName.of("Metadata"));
+      removedPageMetadata++;
+    }
+    if (page.node.has(PDFName.of("PieceInfo"))) {
+      page.node.delete(PDFName.of("PieceInfo"));
+      removedPieceInfo++;
+    }
+    if (stripAnnotationAuthors) {
+      const annots = page.node.lookup(PDFName.of("Annots"));
+      if (annots instanceof PDFArray) {
+        for (let i = 0; i < annots.size(); i++) {
+          const annot = pdfDoc.context.lookup(annots.get(i));
+          if (!(annot instanceof PDFDict)) continue;
+          if (annot.get(PDFName.of("Subtype")) === PDFName.of("Widget")) continue;
+          let changed = false;
+          for (const k of ANNOTATION_PRIVACY_KEYS) {
+            if (annot.has(PDFName.of(k))) {
+              annot.delete(PDFName.of(k));
+              changed = true;
+            }
+          }
+          if (changed) removedAnnotationMeta++;
+        }
+      }
+    }
+  }
+
+  // 5. Indirect objects: any remaining /PieceInfo and embedded JPEG EXIF/XMP/IPTC/COM
+  for (const [, obj] of pdfDoc.context.enumerateIndirectObjects()) {
+    if (obj instanceof PDFDict && obj.has(PDFName.of("PieceInfo"))) {
+      obj.delete(PDFName.of("PieceInfo"));
+      removedPieceInfo++;
+    }
+    if (stripImageMetadata && isRawJpegImageStream(obj, pdfLib)) {
+      const scrubbed = stripJpegMetadataSegments(obj.contents);
+      if (scrubbed.stripped) {
+        obj.contents = scrubbed.bytes;
+        obj.dict.set(PDFName.of("Length"), pdfDoc.context.obj(scrubbed.bytes.length));
+        scrubbedImages++;
+      }
+    }
+  }
+
+  return {
+    removedPageMetadata,
+    removedPieceInfo,
+    removedAnnotationMeta,
+    scrubbedImages,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Text Extraction Helpers (Layout-Aware)
+// ---------------------------------------------------------------------------
+
+function extractPageTextFromItems(items, layoutMode = "layout") {
+  if (layoutMode === "raw") {
+    return items
+      .map((item) => {
+        if (typeof item.str !== "string") return "";
+        return item.hasEOL ? `${item.str}\n` : `${item.str} `;
+      })
+      .join("")
+      .replace(/[ \t]+\n/g, "\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+  }
+
+  // Layout-aware reconstruction using PDF.js transform coordinates [a, b, c, d, x, y]
+  const positioned = [];
+  for (const item of items) {
+    if (typeof item.str !== "string" || item.str.length === 0) continue;
+    const tr = Array.isArray(item.transform) ? item.transform : [1, 0, 0, 1, 0, 0];
+    const x = Number(tr[4]) || 0;
+    const y = Number(tr[5]) || 0;
+    const h = Math.max(Math.abs(Number(item.height) || 0), Math.abs(Number(tr[3]) || 0), 8);
+    const w = Math.max(Number(item.width) || 0, 0);
+    positioned.push({ str: item.str, x, y, w, h });
+  }
+
+  if (positioned.length === 0) return "";
+  // Sort top-to-bottom (higher Y first in PDF coords), then left-to-right
+  positioned.sort((a, b) => (Math.abs(b.y - a.y) > 2 ? b.y - a.y : a.x - b.x));
+
+  const lines = [];
+  for (const item of positioned) {
+    let targetLine = null;
+    for (let i = lines.length - 1; i >= 0 && i >= lines.length - 4; i--) {
+      const tol = Math.max(2.5, Math.min(lines[i].avgH, item.h) * 0.45);
+      if (Math.abs(lines[i].y - item.y) <= tol) {
+        targetLine = lines[i];
+        break;
+      }
+    }
+    if (!targetLine) {
+      targetLine = { y: item.y, avgH: item.h, items: [] };
+      lines.push(targetLine);
+    }
+    targetLine.items.push(item);
+  }
+
+  lines.sort((a, b) => b.y - a.y);
+  const outLines = [];
+  for (const line of lines) {
+    line.items.sort((a, b) => a.x - b.x);
+    let buf = "";
+    let prevEnd = null;
+    for (const it of line.items) {
+      if (prevEnd !== null) {
+        const gap = it.x - prevEnd;
+        const spaceThresh = Math.max(1.5, it.h * 0.18);
+        const colThresh = Math.max(18, it.h * 1.8);
+        if (gap > colThresh && !buf.endsWith("\t")) {
+          buf += "  \t  ";
+        } else if (gap > spaceThresh && !buf.endsWith(" ") && !it.str.startsWith(" ")) {
+          buf += " ";
+        }
+      }
+      buf += it.str;
+      prevEnd = it.x + it.w;
+    }
+    const trimmed = buf.trimEnd();
+    if (trimmed.length > 0) outLines.push(trimmed);
+  }
+
+  return outLines.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+async function withPdfJsDoc(bytes, fn) {
+  const pdfjs = await loadPdfJs();
+  const loadingTask = pdfjs.getDocument({
+    data: new Uint8Array(bytes),
+    verbosity: 0,
+    useSystemFonts: false,
+    disableFontFace: true,
+    isEvalSupported: false,
+  });
+  const pdfDoc = await loadingTask.promise;
+  try {
+    return await fn(pdfDoc);
+  } finally {
+    if (typeof pdfDoc.cleanup === "function") await pdfDoc.cleanup();
+    if (typeof loadingTask.destroy === "function") await loadingTask.destroy();
   }
 }
 
-async function loadPdfDocument(bytes) {
-  const { PDFDocument } = loadPdfLib();
-  try {
-    const doc = await PDFDocument.load(bytes, { updateMetadata: false });
-    return { doc, encrypted: false };
-  } catch (err) {
-    const msg = String(err?.message ?? err);
-    if (/encrypt/i.test(msg)) {
-      const doc = await PDFDocument.load(bytes, {
-        ignoreEncryption: true,
-        updateMetadata: false,
-      });
-      return { doc, encrypted: true };
+// ---------------------------------------------------------------------------
+// PII Detection Validators (Low False Positives, Masked Previews Only)
+// ---------------------------------------------------------------------------
+
+function isValidLuhn(digits) {
+  if (digits.length < 13 || digits.length > 19) return false;
+  let sum = 0;
+  let alt = false;
+  for (let i = digits.length - 1; i >= 0; i--) {
+    let n = digits.charCodeAt(i) - 48;
+    if (n < 0 || n > 9) return false;
+    if (alt) {
+      n *= 2;
+      if (n > 9) n -= 9;
     }
-    throw err;
+    sum += n;
+    alt = !alt;
   }
+  return sum % 10 === 0;
 }
+
+function isValidIban(raw) {
+  const clean = raw.replace(/\s+/g, "").toUpperCase();
+  if (!/^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$/.test(clean)) return false;
+  const rearranged = clean.slice(4) + clean.slice(0, 4);
+  let remainder = 0;
+  for (let i = 0; i < rearranged.length; i++) {
+    const ch = rearranged.charCodeAt(i);
+    const chunk = ch >= 65 && ch <= 90 ? String(ch - 55) : rearranged[i];
+    for (let j = 0; j < chunk.length; j++) {
+      remainder = (remainder * 10 + (chunk.charCodeAt(j) - 48)) % 97;
+    }
+  }
+  return remainder === 1;
+}
+
+function isValidTurkishTckn(raw) {
+  if (!/^[1-9]\d{10}$/.test(raw)) return false;
+  const d = Array.from(raw, (c) => c.charCodeAt(0) - 48);
+  const oddSum = d[0] + d[2] + d[4] + d[6] + d[8];
+  const evenSum = d[1] + d[3] + d[5] + d[7];
+  const check10 = (((oddSum * 7 - evenSum) % 10) + 10) % 10;
+  if (check10 !== d[9]) return false;
+  const sum10 = d.slice(0, 10).reduce((a, b) => a + b, 0);
+  return sum10 % 10 === d[10];
+}
+
+function maskValue(category, raw) {
+  const s = raw.trim();
+  if (category === "email") {
+    const [local, domain] = s.split("@");
+    return `${local.slice(0, 1)}***@${domain}`;
+  }
+  if (s.length <= 6) return "****";
+  return `${s.slice(0, 3)}****${s.slice(-4)}`;
+}
+
+// ---------------------------------------------------------------------------
+// Tool Handlers (16 Offline Tools)
+// ---------------------------------------------------------------------------
 
 async function handleInspect(args) {
   const { absPath, size, bytes } = readPdfBytes(args.path);
-  const { doc, encrypted } = await loadPdfDocument(bytes);
-  return inspectLoadedDoc(doc, absPath, size, encrypted);
+  const loaded = await loadPdfDocument(bytes, {
+    password: args.password ?? "",
+    allowEncryptedFallback: true,
+  });
+  return inspectLoadedDoc(
+    loaded.doc,
+    absPath,
+    size,
+    loaded.encrypted,
+    loaded.unlockError ?? null
+  );
 }
 
 async function handleStripMetadata(args) {
   const { absPath, size, bytes } = readPdfBytes(args.path);
-  const { doc, encrypted } = await loadPdfDocument(bytes);
-  if (encrypted) {
-    throw new Error("Cannot strip metadata from an encrypted PDF without unlocking it first.");
-  }
-  const before = inspectLoadedDoc(doc, absPath, size, false);
+  const loaded = await loadPdfDocument(bytes, { password: args.password ?? "" });
+  const before = inspectLoadedDoc(loaded.doc, absPath, size, loaded.encrypted);
   const outPath = prepareOutputPath(
     args.output_path,
     defaultSiblingPath(absPath, "clean"),
     Boolean(args.overwrite)
   );
 
-  const { PDFDocument } = loadPdfLib();
-  const cleanDoc = await PDFDocument.create({ updateMetadata: false });
-  const indices = doc.getPageIndices();
-  const copiedPages = await cleanDoc.copyPages(doc, indices);
-  for (const p of copiedPages) {
-    cleanDoc.addPage(p);
-  }
-  clearAllMetadata(cleanDoc);
+  // In-place scrubbing preserves bookmarks/outlines, AcroForms, links, tags & attachments!
+  const scrubStats = scrubDocMetadataInPlace(loaded.doc, {
+    stripAnnotationAuthors: args.strip_annotation_authors !== false,
+    stripImageMetadata: args.strip_image_metadata !== false,
+  });
 
-  const outBytes = await cleanDoc.save({
+  const outBytes = await loaded.doc.save({
     useObjectStreams: true,
     updateMetadata: false,
   });
   const outSize = writePdfFile(outPath, outBytes);
 
-  // Re-inspect output to verify privacy status
   const verifyLoaded = await loadPdfDocument(outBytes);
   const after = inspectLoadedDoc(verifyLoaded.doc, outPath, outSize, verifyLoaded.encrypted);
 
@@ -414,17 +1285,22 @@ async function handleStripMetadata(args) {
     afterBytes: outSize,
     savedBytes: size - outSize,
     removedFields: before.exposedFields,
+    scrubStats,
+    preservedOutlines: after.structure.hasOutlines,
+    preservedFormFields: after.structure.formFieldCount,
+    preservedAttachments: after.structure.hasAttachments,
+    preservedStructTree: after.structure.hasStructTree,
     before: {
       privacyStatus: before.privacyStatus,
       metadata: before.metadata,
       hasXmpMetadata: before.hasXmpMetadata,
-      infoDictionaryKeys: before.infoDictionaryKeys,
+      deepPrivacyFindings: before.deepPrivacyFindings,
     },
     after: {
       privacyStatus: after.privacyStatus,
       metadata: after.metadata,
       hasXmpMetadata: after.hasXmpMetadata,
-      infoDictionaryKeys: after.infoDictionaryKeys,
+      deepPrivacyFindings: after.deepPrivacyFindings,
       pageCount: after.pageCount,
     },
   };
@@ -455,17 +1331,14 @@ async function handleMerge(args) {
         `Combined merge input exceeds maximum allowed size (${Math.round(MAX_MERGE_TOTAL_BYTES / (1024 * 1024))} MB).`
       );
     }
-    const { doc, encrypted } = await loadPdfDocument(bytes);
-    if (encrypted) {
-      throw new Error(`Cannot merge encrypted PDF: ${absPath}`);
-    }
-    const pageCount = doc.getPageCount();
+    const loaded = await loadPdfDocument(bytes, { password: args.password ?? "" });
+    const pageCount = loaded.doc.getPageCount();
     const rangeSpec = args.page_ranges?.[i];
     const indices =
       rangeSpec && String(rangeSpec).trim() !== ""
         ? parsePageRanges(String(rangeSpec), pageCount)
-        : doc.getPageIndices();
-    const copied = await merged.copyPages(doc, indices);
+        : loaded.doc.getPageIndices();
+    const copied = await merged.copyPages(loaded.doc, indices);
     for (const p of copied) merged.addPage(p);
     sources.push({
       path: absPath,
@@ -475,7 +1348,7 @@ async function handleMerge(args) {
   }
 
   if (args.strip_metadata) {
-    clearAllMetadata(merged);
+    scrubDocMetadataInPlace(merged, { stripAnnotationAuthors: true, stripImageMetadata: true });
   }
 
   const outBytes = await merged.save({
@@ -496,11 +1369,8 @@ async function handleMerge(args) {
 
 async function handleSplitExtract(args) {
   const { absPath, bytes } = readPdfBytes(args.path);
-  const { doc, encrypted } = await loadPdfDocument(bytes);
-  if (encrypted) {
-    throw new Error("Cannot split or extract from an encrypted PDF.");
-  }
-  const totalPages = doc.getPageCount();
+  const loaded = await loadPdfDocument(bytes, { password: args.password ?? "" });
+  const totalPages = loaded.doc.getPageCount();
   const hasPages = typeof args.pages === "string" && args.pages.trim() !== "";
   const hasChunk = args.chunk_size !== undefined && args.chunk_size !== null;
 
@@ -518,7 +1388,7 @@ async function handleSplitExtract(args) {
       Boolean(args.overwrite)
     );
     const outDoc = await PDFDocument.create({ updateMetadata: false });
-    const copied = await outDoc.copyPages(doc, indices);
+    const copied = await outDoc.copyPages(loaded.doc, indices);
     for (const p of copied) outDoc.addPage(p);
     const outBytes = await outDoc.save({ useObjectStreams: true, updateMetadata: false });
     const outSize = writePdfFile(outPath, outBytes);
@@ -541,7 +1411,6 @@ async function handleSplitExtract(args) {
   const outDir = resolveUserPath(args.output_dir ?? path.dirname(absPath));
   fs.mkdirSync(outDir, { recursive: true });
 
-  // Pre-check all chunk paths before writing anything
   const chunkPlans = [];
   for (let start = 0, part = 1; start < totalPages; start += chunkSize, part++) {
     const end = Math.min(start + chunkSize, totalPages);
@@ -559,7 +1428,7 @@ async function handleSplitExtract(args) {
     const indices = [];
     for (let i = plan.start; i < plan.end; i++) indices.push(i);
     const chunkDoc = await PDFDocument.create({ updateMetadata: false });
-    const copied = await chunkDoc.copyPages(doc, indices);
+    const copied = await chunkDoc.copyPages(loaded.doc, indices);
     for (const p of copied) chunkDoc.addPage(p);
     const outBytes = await chunkDoc.save({ useObjectStreams: true, updateMetadata: false });
     const outSize = writePdfFile(plan.chunkPath, outBytes);
@@ -584,13 +1453,11 @@ async function handleSplitExtract(args) {
 
 async function handleReorderRotate(args) {
   const { absPath, bytes } = readPdfBytes(args.path);
-  const { doc, encrypted } = await loadPdfDocument(bytes);
-  if (encrypted) {
-    throw new Error("Cannot reorder or rotate an encrypted PDF.");
-  }
-  const totalPages = doc.getPageCount();
+  const loaded = await loadPdfDocument(bytes, { password: args.password ?? "" });
+  const totalPages = loaded.doc.getPageCount();
   const hasOrder = Array.isArray(args.page_order) && args.page_order.length > 0;
-  const hasRot = args.rotations && typeof args.rotations === "object" && Object.keys(args.rotations).length > 0;
+  const hasRot =
+    args.rotations && typeof args.rotations === "object" && Object.keys(args.rotations).length > 0;
   if (!hasOrder && !hasRot) {
     throw new Error("Provide 'page_order' and/or 'rotations'.");
   }
@@ -605,7 +1472,7 @@ async function handleReorderRotate(args) {
       return n - 1;
     });
   } else {
-    indices = doc.getPageIndices();
+    indices = loaded.doc.getPageIndices();
   }
 
   const outPath = prepareOutputPath(
@@ -615,14 +1482,19 @@ async function handleReorderRotate(args) {
   );
 
   const { PDFDocument, degrees } = loadPdfLib();
-  const outDoc = await PDFDocument.create({ updateMetadata: false });
-  const copied = await outDoc.copyPages(doc, indices);
-  for (const p of copied) outDoc.addPage(p);
+  const targetDoc = hasOrder
+    ? await PDFDocument.create({ updateMetadata: false })
+    : loaded.doc;
+
+  if (hasOrder) {
+    const copied = await targetDoc.copyPages(loaded.doc, indices);
+    for (const p of copied) targetDoc.addPage(p);
+  }
 
   const rotMap = args.rotations ?? {};
   const appliedRotations = {};
   const allRotRaw = rotMap.all;
-  const outPages = outDoc.getPages();
+  const outPages = targetDoc.getPages();
 
   for (let i = 0; i < outPages.length; i++) {
     const outPageNum = i + 1;
@@ -640,12 +1512,12 @@ async function handleReorderRotate(args) {
     }
   }
 
-  const outBytes = await outDoc.save({ useObjectStreams: true, updateMetadata: false });
+  const outBytes = await targetDoc.save({ useObjectStreams: true, updateMetadata: false });
   const outSize = writePdfFile(outPath, outBytes);
 
   return {
     outputPath: outPath,
-    pageCount: outDoc.getPageCount(),
+    pageCount: targetDoc.getPageCount(),
     pageOrder: indices.map((i) => i + 1),
     appliedRotations,
     outputBytes: outSize,
@@ -654,66 +1526,119 @@ async function handleReorderRotate(args) {
 
 async function handleCompressOptimize(args) {
   const { absPath, size, bytes } = readPdfBytes(args.path);
-  const { doc, encrypted } = await loadPdfDocument(bytes);
-  if (encrypted) {
-    throw new Error("Cannot optimize an encrypted PDF.");
+  const mode = args.mode ?? "lossless";
+  if (mode !== "lossless" && mode !== "balanced" && mode !== "aggressive") {
+    throw new Error("'mode' must be 'lossless', 'balanced', or 'aggressive'.");
   }
+  const defaultMaxDim = mode === "aggressive" ? 1200 : 1600;
+  const defaultQuality = mode === "aggressive" ? 55 : 75;
+  const maxImageDim =
+    args.max_image_dim !== undefined ? Number(args.max_image_dim) : defaultMaxDim;
+  const jpegQuality =
+    args.jpeg_quality !== undefined ? Number(args.jpeg_quality) : defaultQuality;
+
+  if (!Number.isInteger(maxImageDim) || maxImageDim < 100 || maxImageDim > 8000) {
+    throw new Error("'max_image_dim' must be an integer between 100 and 8000.");
+  }
+  if (!Number.isInteger(jpegQuality) || jpegQuality < 15 || jpegQuality > 98) {
+    throw new Error("'jpeg_quality' must be an integer between 15 and 98.");
+  }
+
+  const loaded = await loadPdfDocument(bytes, { password: args.password ?? "" });
   const outPath = prepareOutputPath(
     args.output_path,
     defaultSiblingPath(absPath, "optimized"),
     Boolean(args.overwrite)
   );
 
-  const { PDFDocument } = loadPdfLib();
-  const cleanDoc = await PDFDocument.create({ updateMetadata: false });
-  const copied = await cleanDoc.copyPages(doc, doc.getPageIndices());
-  for (const p of copied) cleanDoc.addPage(p);
+  const pdfLib = loadPdfLib();
+  const { PDFName } = pdfLib;
+  const doc = loaded.doc;
 
-  if (args.strip_metadata) {
-    clearAllMetadata(cleanDoc);
-  } else {
-    // Preserve core Info fields when metadata stripping is not requested
-    const copyIf = (getter, setter) => {
-      try {
-        const val = getter();
-        if (val !== undefined && val !== null && val !== "") setter(val);
-      } catch {
-        // Ignore malformed field
+  let imagesInspected = 0;
+  let imagesCompressed = 0;
+  let imageBytesSaved = 0;
+
+  if (mode === "balanced" || mode === "aggressive") {
+    const jpeg = loadJpegJs();
+    for (const [, obj] of doc.context.enumerateIndirectObjects()) {
+      if (!isRawJpegImageStream(obj, pdfLib)) continue;
+      // Skip masked or custom-decoded images to avoid visual glitches
+      if (obj.dict.has(PDFName.of("SMask")) || obj.dict.has(PDFName.of("ImageMask")) || obj.dict.has(PDFName.of("Decode"))) {
+        continue;
       }
-    };
-    copyIf(() => doc.getTitle(), (v) => cleanDoc.setTitle(v));
-    copyIf(() => doc.getAuthor(), (v) => cleanDoc.setAuthor(v));
-    copyIf(() => doc.getSubject(), (v) => cleanDoc.setSubject(v));
-    copyIf(() => doc.getKeywords(), (v) => cleanDoc.setKeywords(v.split(/,\s*/)));
-    copyIf(() => doc.getCreator(), (v) => cleanDoc.setCreator(v));
+      const cs = obj.dict.get(PDFName.of("ColorSpace"));
+      if (cs && cs !== PDFName.of("DeviceRGB") && cs !== PDFName.of("DeviceGray")) {
+        continue;
+      }
+      imagesInspected++;
+      try {
+        const origBytes = obj.contents;
+        const decoded = jpeg.decode(origBytes, { useTArray: true, maxMemoryUsageInMB: 256 });
+        let targetW = decoded.width;
+        let targetH = decoded.height;
+        let rgba = decoded.data;
+        if (Math.max(targetW, targetH) > maxImageDim) {
+          const scale = maxImageDim / Math.max(targetW, targetH);
+          targetW = Math.max(1, Math.round(targetW * scale));
+          targetH = Math.max(1, Math.round(targetH * scale));
+          rgba = resizeRgbaBilinear(decoded.data, decoded.width, decoded.height, targetW, targetH);
+        }
+        const reencoded = jpeg.encode({ data: rgba, width: targetW, height: targetH }, jpegQuality);
+        const candidate = new Uint8Array(reencoded.data);
+        if (candidate.byteLength < origBytes.byteLength) {
+          imageBytesSaved += origBytes.byteLength - candidate.byteLength;
+          obj.contents = candidate;
+          obj.dict.set(PDFName.of("Width"), doc.context.obj(targetW));
+          obj.dict.set(PDFName.of("Height"), doc.context.obj(targetH));
+          obj.dict.set(PDFName.of("Length"), doc.context.obj(candidate.byteLength));
+          obj.dict.set(PDFName.of("ColorSpace"), PDFName.of("DeviceRGB"));
+          obj.dict.set(PDFName.of("BitsPerComponent"), doc.context.obj(8));
+          imagesCompressed++;
+        }
+      } catch (imgErr) {
+        writeErr("Skipping embedded JPEG during optimization:", imgErr?.message ?? imgErr);
+      }
+    }
   }
 
-  const outBytes = await cleanDoc.save({
+  if (args.strip_metadata) {
+    scrubDocMetadataInPlace(doc, { stripAnnotationAuthors: true, stripImageMetadata: true });
+  }
+
+  const outBytes = await doc.save({
     useObjectStreams: true,
     updateMetadata: false,
   });
   const outSize = writePdfFile(outPath, outBytes);
   const savedBytes = size - outSize;
   const savedPercent = size > 0 ? round2((savedBytes / size) * 100) : 0;
+  const structure = getStructureSummary(doc, pdfLib);
 
-  let note = "Lossless structural rebuild completed using PDF object streams (does not downsample embedded images).";
-  if (savedBytes <= 0) {
+  let note;
+  if (mode === "lossless") {
     note =
-      "File is already compact or dominated by already-compressed raster images/scans; lossless structural optimization (which does not downsample images) yielded no additional reduction.";
-  } else if (savedPercent < 5) {
-    note =
-      "Small lossless reduction (<5%). Embedded raster images/scans likely dominate file size; lossless structural optimization does not downsample images.";
+      savedPercent < 5
+        ? "Small lossless reduction (<5%). Embedded raster images/scans likely dominate file size; lossless mode does not downsample images — try mode: 'balanced' or 'aggressive' for real image compression."
+        : "Lossless in-place optimization completed using PDF object streams (bookmarks, forms, links, and embedded images preserved).";
+  } else {
+    note = `In-place '${mode}' compression completed (max_image_dim=${maxImageDim}, jpeg_quality=${jpegQuality}; compressed ${imagesCompressed}/${imagesInspected} JPEG image(s)). Bookmarks, forms, and links preserved.`;
   }
 
   return {
     outputPath: outPath,
-    pageCount: cleanDoc.getPageCount(),
+    mode,
+    pageCount: doc.getPageCount(),
     beforeBytes: size,
     afterBytes: outSize,
     savedBytes,
     savedPercent,
+    imagesInspected,
+    imagesCompressed,
+    imageBytesSaved,
     metadataStripped: Boolean(args.strip_metadata),
-    mode: "lossless_structural",
+    preservedOutlines: structure.hasOutlines,
+    preservedFormFields: structure.formFieldCount,
     note,
   };
 }
@@ -723,10 +1648,8 @@ async function handleWatermark(args) {
     throw new Error("'text' must be a non-empty string.");
   }
   const { absPath, bytes } = readPdfBytes(args.path);
-  const { doc, encrypted } = await loadPdfDocument(bytes);
-  if (encrypted) {
-    throw new Error("Cannot watermark an encrypted PDF.");
-  }
+  const loaded = await loadPdfDocument(bytes, { password: args.password ?? "" });
+  const doc = loaded.doc;
 
   const position = args.position ?? "diagonal";
   if (position !== "diagonal" && position !== "footer") {
@@ -759,23 +1682,11 @@ async function handleWatermark(args) {
   );
 
   const { StandardFonts, rgb, degrees } = loadPdfLib();
-  const font = await doc.embedFont(StandardFonts.HelveticaBold);
   const text = args.text.trim();
-  const unsupportedChars = [];
-  for (const ch of text) {
-    try {
-      font.encodeText(ch);
-    } catch {
-      if (!unsupportedChars.includes(ch)) unsupportedChars.push(ch);
-    }
-  }
-  if (unsupportedChars.length > 0) {
-    throw new Error(
-      `Watermark text contains character(s) unsupported by standard Helvetica WinAnsi encoding: ${unsupportedChars
-        .map((c) => `'${c}'`)
-        .join(", ")}. Use ASCII / Latin-1 characters (for example replace Turkish ğ/ş/ı/İ with g/s/i/I, or remove emojis/CJK/Cyrillic).`
-    );
-  }
+  const stdFont = await doc.embedFont(StandardFonts.HelveticaBold);
+  const useUnicode = needsUnicodeFont(stdFont, text);
+  const font = useUnicode ? await embedUnicodeFont(doc) : stdFont;
+
   const allPages = doc.getPages();
   const stampedPages = [];
 
@@ -831,6 +1742,92 @@ async function handleWatermark(args) {
     outputPath: outPath,
     text,
     position,
+    unicodeFontUsed: useUnicode,
+    stampedPages,
+    pageCount: totalPages,
+    outputBytes: outSize,
+  };
+}
+
+async function handlePageNumbers(args) {
+  const { absPath, bytes } = readPdfBytes(args.path);
+  const loaded = await loadPdfDocument(bytes, { password: args.password ?? "" });
+  const doc = loaded.doc;
+  const totalPages = doc.getPageCount();
+  const format = typeof args.format === "string" && args.format.trim() ? args.format : "{n} / {total}";
+  const position = args.position ?? "bottom-center";
+  const validPos = ["bottom-center", "bottom-right", "bottom-left", "top-right"];
+  if (!validPos.includes(position)) {
+    throw new Error(`'position' must be one of: ${validPos.join(", ")}.`);
+  }
+  const startNumber = args.start_number !== undefined ? Number(args.start_number) : 1;
+  if (!Number.isInteger(startNumber) || startNumber < 0) {
+    throw new Error("'start_number' must be a non-negative integer.");
+  }
+  const fontSize = args.font_size !== undefined ? Number(args.font_size) : 10;
+  if (!Number.isFinite(fontSize) || fontSize < 6 || fontSize > 48) {
+    throw new Error("'font_size' must be between 6 and 48.");
+  }
+  const marginPt = args.margin_pt !== undefined ? Number(args.margin_pt) : 24;
+  if (!Number.isFinite(marginPt) || marginPt < 4 || marginPt > 144) {
+    throw new Error("'margin_pt' must be between 4 and 144.");
+  }
+  const color = parseHexColor(args.color_hex ?? "#475569");
+  const targetIndices =
+    typeof args.pages === "string" && args.pages.trim() !== ""
+      ? new Set(parsePageRanges(args.pages, totalPages))
+      : null;
+
+  const outPath = prepareOutputPath(
+    args.output_path,
+    defaultSiblingPath(absPath, "numbered"),
+    Boolean(args.overwrite)
+  );
+
+  const { StandardFonts, rgb } = loadPdfLib();
+  const stdFont = await doc.embedFont(StandardFonts.Helvetica);
+  const sampleLabel = format.replace(/\{n\}/g, String(startNumber + totalPages)).replace(/\{total\}/g, String(totalPages));
+  const useUnicode = needsUnicodeFont(stdFont, sampleLabel);
+  const font = useUnicode ? await embedUnicodeFont(doc) : stdFont;
+
+  const pages = doc.getPages();
+  const stampedPages = [];
+  for (let i = 0; i < pages.length; i++) {
+    if (targetIndices && !targetIndices.has(i)) continue;
+    const label = format
+      .replace(/\{n\}/g, String(startNumber + i))
+      .replace(/\{total\}/g, String(startNumber + totalPages - 1));
+    const page = pages[i];
+    const { width, height } = page.getSize();
+    const tw = font.widthOfTextAtSize(label, fontSize);
+
+    let x = (width - tw) / 2;
+    let y = marginPt;
+    if (position === "bottom-right") x = width - tw - marginPt;
+    else if (position === "bottom-left") x = marginPt;
+    else if (position === "top-right") {
+      x = width - tw - marginPt;
+      y = height - marginPt - fontSize;
+    }
+
+    page.drawText(label, {
+      x,
+      y,
+      size: fontSize,
+      font,
+      color: rgb(color.r, color.g, color.b),
+    });
+    stampedPages.push(i + 1);
+  }
+
+  const outBytes = await doc.save({ useObjectStreams: true, updateMetadata: false });
+  const outSize = writePdfFile(outPath, outBytes);
+
+  return {
+    outputPath: outPath,
+    format,
+    position,
+    unicodeFontUsed: useUnicode,
     stampedPages,
     pageCount: totalPages,
     outputBytes: outSize,
@@ -843,18 +1840,13 @@ async function handleExtractText(args) {
   if (!Number.isInteger(maxChars) || maxChars < 1) {
     throw new Error("'max_chars' must be a positive integer.");
   }
+  const layoutMode = args.layout_mode ?? "layout";
+  if (layoutMode !== "layout" && layoutMode !== "raw") {
+    throw new Error("'layout_mode' must be 'layout' or 'raw'.");
+  }
 
-  const pdfjs = await loadPdfJs();
-  const loadingTask = pdfjs.getDocument({
-    data: new Uint8Array(bytes),
-    verbosity: 0,
-    useSystemFonts: false,
-    disableFontFace: true,
-    isEvalSupported: false,
-  });
-
-  const pdfDoc = await loadingTask.promise;
-  try {
+  const readable = await prepareReadablePdfBytes(bytes, args.password ?? "");
+  return withPdfJsDoc(readable.bytes, async (pdfDoc) => {
     const totalPages = pdfDoc.numPages;
     const indices =
       typeof args.pages === "string" && args.pages.trim() !== ""
@@ -868,15 +1860,7 @@ async function handleExtractText(args) {
     for (const idx of indices) {
       const page = await pdfDoc.getPage(idx + 1);
       const textContent = await page.getTextContent();
-      let pageText = textContent.items
-        .map((item) => {
-          if (typeof item.str !== "string") return "";
-          return item.hasEOL ? `${item.str}\n` : `${item.str} `;
-        })
-        .join("")
-        .replace(/[ \t]+\n/g, "\n")
-        .replace(/\n{3,}/g, "\n\n")
-        .trim();
+      let pageText = extractPageTextFromItems(textContent.items, layoutMode);
 
       const remaining = maxChars - totalChars;
       if (remaining <= 0) {
@@ -888,11 +1872,7 @@ async function handleExtractText(args) {
         truncated = true;
       }
       totalChars += pageText.length;
-      pages.push({
-        page: idx + 1,
-        charCount: pageText.length,
-        text: pageText,
-      });
+      pages.push({ page: idx + 1, charCount: pageText.length, text: pageText });
       if (truncated) break;
     }
 
@@ -907,60 +1887,262 @@ async function handleExtractText(args) {
       path: absPath,
       pageCount: totalPages,
       extractedPageCount: pages.length,
+      layoutMode,
       totalChars,
       truncated,
       likelyScanned,
       hint: likelyScanned
-        ? "Very little selectable text was extracted. This PDF is likely a scanned or image-only document — fall back to Antigravity's built-in read_file tool (page images) for visual reading/OCR."
+        ? "Very little selectable text was extracted. This PDF is likely a scanned or image-only document — call pdf_render_pages to render target pages to PNG and inspect them visually with read_file."
         : null,
       pages,
     };
+  });
+}
+
+async function handleSearch(args) {
+  if (typeof args.query !== "string" || args.query.length === 0) {
+    throw new Error("'query' must be a non-empty string.");
+  }
+  const { absPath, bytes } = readPdfBytes(args.path);
+  const isRegex = Boolean(args.is_regex);
+  const caseSensitive = Boolean(args.case_sensitive);
+  const maxMatches = args.max_matches !== undefined ? Number(args.max_matches) : 50;
+  const contextChars = args.context_chars !== undefined ? Number(args.context_chars) : 80;
+
+  if (!Number.isInteger(maxMatches) || maxMatches < 1 || maxMatches > 500) {
+    throw new Error("'max_matches' must be an integer between 1 and 500.");
+  }
+  if (!Number.isInteger(contextChars) || contextChars < 10 || contextChars > 300) {
+    throw new Error("'context_chars' must be an integer between 10 and 300.");
+  }
+
+  const flags = caseSensitive ? "g" : "gi";
+  let regex;
+  try {
+    const pattern = isRegex
+      ? args.query
+      : args.query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    regex = new RegExp(pattern, flags);
+  } catch (err) {
+    throw new Error(`Invalid search pattern: ${err?.message ?? err}`);
+  }
+
+  const readable = await prepareReadablePdfBytes(bytes, args.password ?? "");
+  return withPdfJsDoc(readable.bytes, async (pdfDoc) => {
+    const totalPages = pdfDoc.numPages;
+    const matches = [];
+    const matchedPagesSet = new Set();
+
+    for (let i = 0; i < totalPages && matches.length < maxMatches; i++) {
+      const page = await pdfDoc.getPage(i + 1);
+      const tc = await page.getTextContent();
+      const text = extractPageTextFromItems(tc.items, "layout");
+      regex.lastIndex = 0;
+      let m;
+      while ((m = regex.exec(text)) !== null && matches.length < maxMatches) {
+        if (m[0].length === 0) {
+          regex.lastIndex++;
+          continue;
+        }
+        const start = Math.max(0, m.index - contextChars);
+        const end = Math.min(text.length, m.index + m[0].length + contextChars);
+        const snippet = text.slice(start, end).replace(/\s+/g, " ").trim();
+        matches.push({ page: i + 1, match: m[0], snippet });
+        matchedPagesSet.add(i + 1);
+      }
+    }
+
+    return {
+      path: absPath,
+      query: args.query,
+      pageCount: totalPages,
+      matchCount: matches.length,
+      truncated: matches.length >= maxMatches,
+      matchedPages: Array.from(matchedPagesSet),
+      matches,
+    };
+  });
+}
+
+async function handlePiiScan(args) {
+  const { absPath, bytes } = readPdfBytes(args.path);
+  const readable = await prepareReadablePdfBytes(bytes, args.password ?? "");
+
+  const patterns = [
+    { category: "email", regex: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, validate: () => true },
+    { category: "iban", regex: /\b[A-Z]{2}\d{2}(?:\s?[A-Z0-9]){11,30}\b/g, validate: isValidIban },
+    { category: "credit_card", regex: /\b(?:\d[ -]*?){13,19}\b/g, validate: (s) => isValidLuhn(s.replace(/[ -]/g, "")) },
+    { category: "us_ssn", regex: /\b(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}\b/g, validate: () => true },
+    { category: "tr_tckn", regex: /\b[1-9]\d{10}\b/g, validate: isValidTurkishTckn },
+    { category: "api_key", regex: /\b(?:sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|xoxb-[A-Za-z0-9-]{16,})\b/g, validate: () => true },
+  ];
+
+  return withPdfJsDoc(readable.bytes, async (pdfDoc) => {
+    const totalPages = pdfDoc.numPages;
+    const indices =
+      typeof args.pages === "string" && args.pages.trim() !== ""
+        ? parsePageRanges(args.pages, totalPages)
+        : Array.from({ length: totalPages }, (_, i) => i);
+
+    const counts = {};
+    const findings = [];
+    const seen = new Set();
+
+    for (const idx of indices) {
+      const page = await pdfDoc.getPage(idx + 1);
+      const tc = await page.getTextContent();
+      const text = extractPageTextFromItems(tc.items, "layout");
+      for (const pat of patterns) {
+        pat.regex.lastIndex = 0;
+        let m;
+        while ((m = pat.regex.exec(text)) !== null) {
+          const raw = m[0].trim();
+          if (!pat.validate(raw)) continue;
+          const dedupKey = `${idx + 1}|${pat.category}|${raw}`;
+          if (seen.has(dedupKey)) continue;
+          seen.add(dedupKey);
+          counts[pat.category] = (counts[pat.category] ?? 0) + 1;
+          findings.push({
+            page: idx + 1,
+            category: pat.category,
+            maskedPreview: maskValue(pat.category, raw),
+          });
+        }
+      }
+    }
+
+    return {
+      path: absPath,
+      pageCount: totalPages,
+      scannedPages: indices.length,
+      totalFindings: findings.length,
+      status: findings.length === 0 ? "no_pii_detected" : "pii_detected",
+      countsByCategory: counts,
+      findings,
+    };
+  });
+}
+
+async function handleRenderPages(args) {
+  const { absPath, bytes } = readPdfBytes(args.path);
+  const dpi = args.dpi !== undefined ? Number(args.dpi) : 150;
+  if (!Number.isFinite(dpi) || dpi < 72 || dpi > 300) {
+    throw new Error("'dpi' must be between 72 and 300.");
+  }
+  const scale = dpi / 72;
+  const readable = await prepareReadablePdfBytes(bytes, args.password ?? "");
+
+  const lib = await loadPdfium();
+  const pdfDoc = await lib.loadDocument(readable.bytes);
+  try {
+    const totalPages = pdfDoc.getPageCount();
+    const indices =
+      typeof args.pages === "string" && args.pages.trim() !== ""
+        ? parsePageRanges(args.pages, totalPages)
+        : [0];
+    if (indices.length > MAX_RENDER_PAGES_PER_CALL) {
+      throw new Error(
+        `Requested ${indices.length} pages; maximum per pdf_render_pages call is ${MAX_RENDER_PAGES_PER_CALL}.`
+      );
+    }
+
+    const ext = path.extname(absPath);
+    const stem = path.basename(absPath, ext || undefined);
+    const outDir = resolveUserPath(args.output_dir ?? path.dirname(absPath));
+    fs.mkdirSync(outDir, { recursive: true });
+
+    const planned = indices.map((idx) => {
+      const outPath = path.join(outDir, `${stem}_page_${String(idx + 1).padStart(3, "0")}.png`);
+      if (fs.existsSync(outPath) && !args.overwrite) {
+        throw new Error(
+          `Output image already exists: ${outPath}. Choose another output_dir or pass overwrite: true explicitly.`
+        );
+      }
+      return { idx, outPath };
+    });
+
+    const pages = [];
+    for (const item of planned) {
+      const page = pdfDoc.getPage(item.idx);
+      const rendered = await page.render({ scale });
+      const pngBuf = encodeRgbaToPng(rendered.data, rendered.width, rendered.height);
+      fs.writeFileSync(item.outPath, pngBuf);
+      pages.push({
+        page: item.idx + 1,
+        path: item.outPath,
+        widthPx: rendered.width,
+        heightPx: rendered.height,
+        sizeBytes: pngBuf.length,
+      });
+    }
+
+    return {
+      sourcePath: absPath,
+      outputDir: outDir,
+      dpi,
+      totalPages,
+      renderedCount: pages.length,
+      pages,
+    };
   } finally {
-    if (typeof pdfDoc.cleanup === "function") await pdfDoc.cleanup();
-    if (typeof loadingTask.destroy === "function") await loadingTask.destroy();
+    pdfDoc.destroy();
   }
 }
 
-function readImageBytes(filePath) {
-  const absPath = resolveUserPath(filePath);
-  if (!fs.existsSync(absPath)) {
-    throw new Error(`Image file not found: ${absPath}`);
+async function handleUnlockProtect(args) {
+  const action = args.action;
+  if (action !== "unlock" && action !== "protect") {
+    throw new Error("'action' must be 'unlock' or 'protect'.");
   }
-  const stat = fs.statSync(absPath);
-  if (!stat.isFile()) {
-    throw new Error(`Path is not a regular file: ${absPath}`);
-  }
-  if (stat.size > MAX_INPUT_BYTES) {
-    throw new Error(
-      `Image exceeds maximum allowed size (${Math.round(MAX_INPUT_BYTES / (1024 * 1024))} MB): ${absPath}`
+  const { absPath, size, bytes } = readPdfBytes(args.path);
+
+  if (action === "unlock") {
+    const outPath = prepareOutputPath(
+      args.output_path,
+      defaultSiblingPath(absPath, "unlocked"),
+      Boolean(args.overwrite)
     );
+    const decBytes = await decryptPdfBytesWithQpdf(bytes, args.password ?? "");
+    const outSize = writePdfFile(outPath, decBytes);
+    return {
+      action: "unlock",
+      outputPath: outPath,
+      beforeBytes: size,
+      afterBytes: outSize,
+      encrypted: false,
+    };
   }
-  const raw = fs.readFileSync(absPath);
-  return {
-    absPath,
-    size: stat.size,
-    bytes: new Uint8Array(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength)),
-  };
-}
 
-function detectImageFormat(bytes) {
-  if (
-    bytes.length >= 8 &&
-    bytes[0] === 0x89 &&
-    bytes[1] === 0x50 &&
-    bytes[2] === 0x4e &&
-    bytes[3] === 0x47 &&
-    bytes[4] === 0x0d &&
-    bytes[5] === 0x0a &&
-    bytes[6] === 0x1a &&
-    bytes[7] === 0x0a
-  ) {
-    return "png";
+  const userPwd = typeof args.user_password === "string" ? args.user_password : "";
+  const ownerPwd = typeof args.owner_password === "string" && args.owner_password.length > 0
+    ? args.owner_password
+    : userPwd;
+  if (!userPwd && !ownerPwd) {
+    throw new Error("'protect' requires at least 'user_password' or 'owner_password'.");
   }
-  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
-    return "jpeg";
-  }
-  return null;
+  const outPath = prepareOutputPath(
+    args.output_path,
+    defaultSiblingPath(absPath, "protected"),
+    Boolean(args.overwrite)
+  );
+  const encBytes = await runQpdf(bytes, (inFile, outFile) => [
+    "--encrypt",
+    userPwd,
+    ownerPwd,
+    "256",
+    "--",
+    inFile,
+    outFile,
+  ]);
+  const outSize = writePdfFile(outPath, encBytes);
+  return {
+    action: "protect",
+    encryption: "AES-256",
+    outputPath: outPath,
+    beforeBytes: size,
+    afterBytes: outSize,
+    encrypted: true,
+  };
 }
 
 function describeFormField(field, pdfLib) {
@@ -1014,13 +2196,15 @@ function describeFormField(field, pdfLib) {
 
 async function handleFormInspect(args) {
   const { absPath, bytes } = readPdfBytes(args.path);
-  const { doc, encrypted } = await loadPdfDocument(bytes);
-  const pageCount = doc.getPageCount();
+  const loaded = await loadPdfDocument(bytes, {
+    password: args.password ?? "",
+    allowEncryptedFallback: true,
+  });
   const pdfLib = loadPdfLib();
 
   let rawFields = [];
   try {
-    rawFields = doc.getForm().getFields();
+    rawFields = loaded.doc.getForm().getFields();
   } catch {
     rawFields = [];
   }
@@ -1028,8 +2212,8 @@ async function handleFormInspect(args) {
   const fields = rawFields.map((f) => describeFormField(f, pdfLib));
   return {
     path: absPath,
-    pageCount,
-    encrypted,
+    pageCount: loaded.doc.getPageCount(),
+    encrypted: loaded.encrypted,
     hasForm: fields.length > 0,
     fieldCount: fields.length,
     fields,
@@ -1046,10 +2230,8 @@ async function handleFormFill(args) {
   }
 
   const { absPath, bytes } = readPdfBytes(args.path);
-  const { doc, encrypted } = await loadPdfDocument(bytes);
-  if (encrypted) {
-    throw new Error("Cannot fill form fields in an encrypted PDF without unlocking it first.");
-  }
+  const loaded = await loadPdfDocument(bytes, { password: args.password ?? "" });
+  const doc = loaded.doc;
 
   const outPath = prepareOutputPath(
     args.output_path,
@@ -1078,6 +2260,18 @@ async function handleFormFill(args) {
   const availableNames = Array.from(fieldMap.keys());
 
   const helvetica = await doc.embedFont(StandardFonts.Helvetica);
+  let requireUnicode = false;
+  for (const [name, val] of entries) {
+    const field = fieldMap.get(name);
+    if (field && PDFTextField && field instanceof PDFTextField && val !== null && val !== undefined) {
+      if (needsUnicodeFont(helvetica, String(val))) {
+        requireUnicode = true;
+        break;
+      }
+    }
+  }
+  const appearanceFont = requireUnicode ? await embedUnicodeFont(doc) : helvetica;
+
   const filledFields = [];
 
   for (const [name, val] of entries) {
@@ -1090,17 +2284,10 @@ async function handleFormFill(args) {
 
     if (PDFTextField && field instanceof PDFTextField) {
       const strVal = val === null || val === undefined ? "" : String(val);
-      for (const ch of strVal) {
-        if (ch === "\n" || ch === "\r" || ch === "\t") continue;
-        try {
-          helvetica.encodeText(ch);
-        } catch {
-          throw new Error(
-            `Value for text field '${name}' contains character '${ch}' unsupported by standard Helvetica WinAnsi encoding. Use ASCII / Latin-1 characters.`
-          );
-        }
-      }
       field.setText(strVal);
+      if (requireUnicode) {
+        try { field.updateAppearances(appearanceFont); } catch {}
+      }
       filledFields.push({ name, type: "text", value: strVal });
     } else if (PDFCheckBox && field instanceof PDFCheckBox) {
       if (typeof val !== "boolean") {
@@ -1155,13 +2342,9 @@ async function handleFormFill(args) {
   }
 
   try {
-    form.updateFieldAppearances(helvetica);
+    form.updateFieldAppearances(appearanceFont);
   } catch {
-    try {
-      form.updateFieldAppearances();
-    } catch {
-      // Proceed even if an unrelated pre-existing field has a custom appearance stream
-    }
+    try { form.updateFieldAppearances(); } catch {}
   }
 
   const flattened = Boolean(args.flatten);
@@ -1170,7 +2353,7 @@ async function handleFormFill(args) {
   }
   const metadataStripped = Boolean(args.strip_metadata);
   if (metadataStripped) {
-    clearAllMetadata(doc);
+    scrubDocMetadataInPlace(doc, { stripAnnotationAuthors: true, stripImageMetadata: true });
   }
 
   const outBytes = await doc.save({
@@ -1183,6 +2366,7 @@ async function handleFormFill(args) {
     outputPath: outPath,
     filledCount: filledFields.length,
     filledFields,
+    unicodeFontUsed: requireUnicode,
     flattened,
     metadataStripped,
     outputBytes: outSize,
@@ -1229,15 +2413,21 @@ async function handleImagesToPdf(args) {
         `Unsupported image format (only PNG and JPEG are supported offline): ${absPath}`
       );
     }
-    const embedded = fmt === "png" ? await pdfDoc.embedPng(bytes) : await pdfDoc.embedJpg(bytes);
 
-    let pw;
-    let ph;
-    let drawX;
-    let drawY;
-    let drawW;
-    let drawH;
+    let embedBytes = bytes;
+    let orientationFixed = false;
+    let imageMetadataStripped = false;
+    if (fmt === "jpeg") {
+      const norm = normalizeJpegOrientation(bytes, Boolean(args.strip_metadata));
+      embedBytes = norm.bytes;
+      orientationFixed = norm.orientationFixed;
+      imageMetadataStripped = norm.metadataStripped;
+    }
 
+    const embedded =
+      fmt === "png" ? await pdfDoc.embedPng(embedBytes) : await pdfDoc.embedJpg(embedBytes);
+
+    let pw, ph, drawX, drawY, drawW, drawH;
     if (pageSize === "fit") {
       pw = embedded.width + marginPt * 2;
       ph = embedded.height + marginPt * 2;
@@ -1274,13 +2464,15 @@ async function handleImagesToPdf(args) {
       heightPx: embedded.height,
       pageWidthPt: round2(pw),
       pageHeightPt: round2(ph),
+      orientationFixed,
+      imageMetadataStripped,
       sizeBytes: size,
     });
   }
 
   const metadataStripped = Boolean(args.strip_metadata);
   if (metadataStripped) {
-    clearAllMetadata(pdfDoc);
+    scrubDocMetadataInPlace(pdfDoc, { stripAnnotationAuthors: true, stripImageMetadata: true });
   }
 
   const outBytes = await pdfDoc.save({
@@ -1301,70 +2493,75 @@ async function handleImagesToPdf(args) {
   };
 }
 
+// ---------------------------------------------------------------------------
+// MCP Tool Definitions (16 Tools with MCP Annotations)
+// ---------------------------------------------------------------------------
+
+const READ_ONLY_ANNOTATIONS = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+};
+
+const WRITE_ANNOTATIONS = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: false,
+  openWorldHint: false,
+};
+
 const TOOLS = [
   {
     name: "pdf_inspect",
     description:
-      "Inspect a local PDF file offline: file size, page count, dimensions (pt & mm), rotation, encryption status, Info metadata fields, XMP /Metadata stream presence, and privacyStatus.",
+      "Deeply inspect a local PDF offline: file size, pages, dimensions, rotation, encryption, Info/XMP metadata, page-level XMP, PieceInfo, annotation authors, embedded JPEG EXIF/XMP, structure (outlines/forms/attachments/tags), and honest privacyStatus.",
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: "object",
       required: ["path"],
       additionalProperties: false,
       properties: {
         path: { type: "string", description: "Path to the local PDF file." },
+        password: { type: "string", description: "Optional password for encrypted PDFs." },
       },
     },
   },
   {
     name: "pdf_strip_metadata",
     description:
-      "Strip all Info dictionary metadata (Title, Author, Subject, Keywords, Creator, Producer, dates), trailer /Info, and catalog XMP /Metadata stream locally, then re-inspect to verify clean privacy status.",
+      "Deeply scrub PDF metadata IN-PLACE (preserving bookmarks/outlines, AcroForms, links, tags, and attachments): removes trailer /Info, catalog & page XMP, /PieceInfo, non-Widget annotation authors/dates, and embedded JPEG EXIF/XMP/IPTC/COM segments.",
+    annotations: WRITE_ANNOTATIONS,
     inputSchema: {
       type: "object",
       required: ["path"],
       additionalProperties: false,
       properties: {
         path: { type: "string", description: "Path to the source PDF file." },
-        output_path: {
-          type: "string",
-          description: "Optional output PDF path. Defaults to '<name>.clean.pdf'.",
-        },
-        overwrite: {
-          type: "boolean",
-          description: "Allow overwriting an existing output file (default: false).",
-        },
+        output_path: { type: "string", description: "Optional output PDF path. Defaults to '<name>.clean.pdf'." },
+        password: { type: "string", description: "Optional password for encrypted PDFs." },
+        strip_annotation_authors: { type: "boolean", description: "Remove author/subject/date fields from non-Widget annotations (default: true)." },
+        strip_image_metadata: { type: "boolean", description: "Losslessly strip EXIF/XMP/IPTC/COM from embedded JPEG images (default: true)." },
+        overwrite: { type: "boolean", description: "Allow overwriting an existing output file (default: false)." },
       },
     },
   },
   {
     name: "pdf_merge",
     description:
-      "Merge 2 or more local PDF files in order into a single PDF, with optional per-file 1-based page ranges and optional metadata stripping.",
+      "Merge 2 or more local PDF files in order into a single PDF, with optional per-file 1-based page ranges, password unlock, and deep metadata stripping.",
+    annotations: WRITE_ANNOTATIONS,
     inputSchema: {
       type: "object",
       required: ["paths", "output_path"],
       additionalProperties: false,
       properties: {
-        paths: {
-          type: "array",
-          items: { type: "string" },
-          minItems: 2,
-          description: "Ordered array of local PDF file paths to merge.",
-        },
+        paths: { type: "array", items: { type: "string" }, minItems: 2, description: "Ordered array of local PDF paths to merge." },
         output_path: { type: "string", description: "Destination path for the merged PDF." },
-        page_ranges: {
-          type: "array",
-          items: { type: "string" },
-          description: "Optional per-file 1-based page ranges matching 'paths' length (e.g. ['1-3', '2,4']).",
-        },
-        strip_metadata: {
-          type: "boolean",
-          description: "Strip all metadata from the merged output PDF (default: false).",
-        },
-        overwrite: {
-          type: "boolean",
-          description: "Allow overwriting an existing output file (default: false).",
-        },
+        page_ranges: { type: "array", items: { type: "string" }, description: "Optional per-file 1-based page ranges." },
+        password: { type: "string", description: "Optional shared password for encrypted input PDFs." },
+        strip_metadata: { type: "boolean", description: "Deeply strip metadata from the merged output (default: false)." },
+        overwrite: { type: "boolean", description: "Allow overwriting an existing output file (default: false)." },
       },
     },
   },
@@ -1372,246 +2569,254 @@ const TOOLS = [
     name: "pdf_split_extract",
     description:
       "Extract selected pages into one PDF ('pages') or split a PDF into fixed-size chunk files ('chunk_size'). Specify exactly one of 'pages' or 'chunk_size'.",
+    annotations: WRITE_ANNOTATIONS,
     inputSchema: {
       type: "object",
       required: ["path"],
       additionalProperties: false,
       properties: {
         path: { type: "string", description: "Path to the source PDF file." },
-        pages: {
-          type: "string",
-          description: "1-based page range to extract (e.g. '1-3,7,10-12').",
-        },
-        chunk_size: {
-          type: "integer",
-          minimum: 1,
-          description: "Number of pages per split chunk PDF.",
-        },
-        output_path: {
-          type: "string",
-          description: "Optional output path for 'pages' extract mode. Defaults to '<name>.extracted.pdf'.",
-        },
-        output_dir: {
-          type: "string",
-          description: "Optional output directory for 'chunk_size' split mode. Defaults to source directory.",
-        },
-        overwrite: {
-          type: "boolean",
-          description: "Allow overwriting existing output files (default: false).",
-        },
+        pages: { type: "string", description: "1-based page range to extract (e.g. '1-3,7,10-12')." },
+        chunk_size: { type: "integer", minimum: 1, description: "Number of pages per split chunk PDF." },
+        output_path: { type: "string", description: "Optional output path for 'pages' extract mode." },
+        output_dir: { type: "string", description: "Optional output directory for 'chunk_size' split mode." },
+        password: { type: "string", description: "Optional password for encrypted PDFs." },
+        overwrite: { type: "boolean", description: "Allow overwriting existing output files (default: false)." },
       },
     },
   },
   {
     name: "pdf_reorder_rotate",
     description:
-      "Reorder or filter pages (1-based indices) and/or rotate specific pages (or 'all') by multiples of 90 degrees locally.",
+      "Reorder or filter pages (1-based indices) and/or rotate specific pages (or 'all') by multiples of 90 degrees locally. Preserves bookmarks/forms when only rotating.",
+    annotations: WRITE_ANNOTATIONS,
     inputSchema: {
       type: "object",
       required: ["path"],
       additionalProperties: false,
       properties: {
         path: { type: "string", description: "Path to the source PDF file." },
-        page_order: {
-          type: "array",
-          items: { type: "integer", minimum: 1 },
-          description: "New 1-based page order (e.g. [3, 1, 2]). Pages omitted are dropped.",
-        },
-        rotations: {
-          type: "object",
-          description: "Map of output 1-based page numbers (or 'all') to clockwise rotation delta (90, 180, 270).",
-          additionalProperties: { type: "integer" },
-        },
-        output_path: {
-          type: "string",
-          description: "Optional output PDF path. Defaults to '<name>.reordered.pdf'.",
-        },
-        overwrite: {
-          type: "boolean",
-          description: "Allow overwriting an existing output file (default: false).",
-        },
+        page_order: { type: "array", items: { type: "integer", minimum: 1 }, description: "New 1-based page order." },
+        rotations: { type: "object", description: "Map of 1-based page numbers (or 'all') to clockwise degrees (90, 180, 270).", additionalProperties: { type: "integer" } },
+        output_path: { type: "string", description: "Optional output PDF path." },
+        password: { type: "string", description: "Optional password for encrypted PDFs." },
+        overwrite: { type: "boolean", description: "Allow overwriting an existing output file (default: false)." },
       },
     },
   },
   {
     name: "pdf_compress_optimize",
     description:
-      "Lossless structural optimization only (rebuilds the document and uses PDF object streams to remove orphaned objects and incremental-save bloat; does NOT lossily downsample embedded raster images). Reports exact byte savings honestly.",
+      "Optimize a local PDF IN-PLACE (preserving bookmarks, AcroForms, links, tags, attachments). Supports 'lossless' (object streams only), 'balanced' (JPEG downsample <=1600px, q=75), and 'aggressive' (JPEG <=1200px, q=55).",
+    annotations: WRITE_ANNOTATIONS,
     inputSchema: {
       type: "object",
       required: ["path"],
       additionalProperties: false,
       properties: {
         path: { type: "string", description: "Path to the source PDF file." },
-        output_path: {
-          type: "string",
-          description: "Optional output PDF path. Defaults to '<name>.optimized.pdf'.",
-        },
-        strip_metadata: {
-          type: "boolean",
-          description: "Also strip all metadata while optimizing (default: false).",
-        },
-        overwrite: {
-          type: "boolean",
-          description: "Allow overwriting an existing output file (default: false).",
-        },
+        output_path: { type: "string", description: "Optional output PDF path." },
+        mode: { type: "string", enum: ["lossless", "balanced", "aggressive"], description: "Optimization mode (default: 'lossless')." },
+        max_image_dim: { type: "integer", minimum: 100, maximum: 8000, description: "Optional max JPEG pixel dimension for balanced/aggressive modes." },
+        jpeg_quality: { type: "integer", minimum: 15, maximum: 98, description: "Optional JPEG quality (15-98) for balanced/aggressive modes." },
+        strip_metadata: { type: "boolean", description: "Also deeply strip all metadata (default: false)." },
+        password: { type: "string", description: "Optional password for encrypted PDFs." },
+        overwrite: { type: "boolean", description: "Allow overwriting an existing output file (default: false)." },
       },
     },
   },
   {
     name: "pdf_watermark",
     description:
-      "Stamp a diagonal center or bottom-center footer text watermark onto all or selected pages of a local PDF. Supports standard WinAnsi (ASCII/Latin-1) characters.",
+      "Stamp a diagonal center or bottom-center footer text watermark onto all or selected pages. Automatically embeds bundled Unicode font (DejaVu Sans subset) for Turkish, Cyrillic, Greek, Latin-Ext, and symbols.",
+    annotations: WRITE_ANNOTATIONS,
     inputSchema: {
       type: "object",
       required: ["path", "text"],
       additionalProperties: false,
       properties: {
         path: { type: "string", description: "Path to the source PDF file." },
-        text: { type: "string", description: "Watermark text to stamp." },
-        output_path: {
-          type: "string",
-          description: "Optional output PDF path. Defaults to '<name>.watermarked.pdf'.",
-        },
-        opacity: {
-          type: "number",
-          minimum: 0.01,
-          maximum: 1,
-          description: "Opacity from 0.01 to 1.0 (default: 0.22 diagonal, 0.6 footer).",
-        },
-        font_size: {
-          type: "number",
-          minimum: 6,
-          maximum: 200,
-          description: "Optional font size in points.",
-        },
-        rotation_deg: {
-          type: "number",
-          description: "Angle in degrees for diagonal watermarks (default: 45).",
-        },
-        color_hex: {
-          type: "string",
-          description: "Hex color '#RRGGBB' (default: '#64748B').",
-        },
-        position: {
-          type: "string",
-          enum: ["diagonal", "footer"],
-          description: "Watermark placement (default: 'diagonal').",
-        },
-        pages: {
-          type: "string",
-          description: "Optional 1-based page range to watermark (e.g. '1,3-5'). Defaults to all pages.",
-        },
-        overwrite: {
-          type: "boolean",
-          description: "Allow overwriting an existing output file (default: false).",
-        },
+        text: { type: "string", description: "Watermark text (full Unicode supported via bundled DejaVu Sans)." },
+        output_path: { type: "string", description: "Optional output PDF path." },
+        opacity: { type: "number", minimum: 0.01, maximum: 1, description: "Opacity from 0.01 to 1.0." },
+        font_size: { type: "number", minimum: 6, maximum: 200, description: "Optional font size in points." },
+        rotation_deg: { type: "number", description: "Angle for diagonal watermarks (default: 45)." },
+        color_hex: { type: "string", description: "Hex color '#RRGGBB' (default: '#64748B')." },
+        position: { type: "string", enum: ["diagonal", "footer"], description: "Placement (default: 'diagonal')." },
+        pages: { type: "string", description: "Optional 1-based page range." },
+        password: { type: "string", description: "Optional password for encrypted PDFs." },
+        overwrite: { type: "boolean", description: "Allow overwriting an existing output file (default: false)." },
+      },
+    },
+  },
+  {
+    name: "pdf_page_numbers",
+    description:
+      "Stamp customizable page numbers (full Unicode supported) onto all or selected pages of a local PDF.",
+    annotations: WRITE_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      required: ["path"],
+      additionalProperties: false,
+      properties: {
+        path: { type: "string", description: "Path to the source PDF file." },
+        format: { type: "string", description: "Label template using {n} and {total} (default: '{n} / {total}')." },
+        position: { type: "string", enum: ["bottom-center", "bottom-right", "bottom-left", "top-right"], description: "Placement (default: 'bottom-center')." },
+        start_number: { type: "integer", minimum: 0, description: "Starting page number (default: 1)." },
+        font_size: { type: "number", minimum: 6, maximum: 48, description: "Font size in points (default: 10)." },
+        margin_pt: { type: "number", minimum: 4, maximum: 144, description: "Edge margin in points (default: 24)." },
+        color_hex: { type: "string", description: "Hex color '#RRGGBB' (default: '#475569')." },
+        pages: { type: "string", description: "Optional 1-based page range." },
+        output_path: { type: "string", description: "Optional output PDF path." },
+        password: { type: "string", description: "Optional password for encrypted PDFs." },
+        overwrite: { type: "boolean", description: "Allow overwriting an existing output file (default: false)." },
       },
     },
   },
   {
     name: "pdf_extract_text",
     description:
-      "Extract page-by-page text from a local PDF completely offline using bundled PDF.js (isEvalSupported: false, no system font fetching). Returns likelyScanned: true if the PDF appears image-only/scanned.",
+      "Extract page-by-page text offline using bundled PDF.js. Uses coordinate-sorted 'layout' mode by default to preserve multi-column text and tables cleanly. Returns likelyScanned: true with a hint to call pdf_render_pages for scanned PDFs.",
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: "object",
       required: ["path"],
       additionalProperties: false,
       properties: {
         path: { type: "string", description: "Path to the local PDF file." },
-        pages: {
-          type: "string",
-          description: "Optional 1-based page range to extract (e.g. '1-5'). Defaults to all pages.",
-        },
-        max_chars: {
-          type: "integer",
-          minimum: 1,
-          description: "Maximum total characters returned (default: 50000).",
-        },
+        pages: { type: "string", description: "Optional 1-based page range (e.g. '1-5')." },
+        layout_mode: { type: "string", enum: ["layout", "raw"], description: "Text reconstruction mode (default: 'layout')." },
+        max_chars: { type: "integer", minimum: 1, description: "Maximum total characters returned (default: 50000)." },
+        password: { type: "string", description: "Optional password for encrypted PDFs." },
+      },
+    },
+  },
+  {
+    name: "pdf_search",
+    description:
+      "Search a local PDF offline for keywords or regex patterns and return exact page numbers and context snippets — ideal for locating relevant pages before extracting text to save context tokens.",
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      required: ["path", "query"],
+      additionalProperties: false,
+      properties: {
+        path: { type: "string", description: "Path to the local PDF file." },
+        query: { type: "string", description: "Keyword or regex pattern to search for." },
+        is_regex: { type: "boolean", description: "Treat query as a regular expression (default: false)." },
+        case_sensitive: { type: "boolean", description: "Case-sensitive search (default: false)." },
+        max_matches: { type: "integer", minimum: 1, maximum: 500, description: "Maximum matches returned (default: 50)." },
+        context_chars: { type: "integer", minimum: 10, maximum: 300, description: "Context characters around each match (default: 80)." },
+        password: { type: "string", description: "Optional password for encrypted PDFs." },
+      },
+    },
+  },
+  {
+    name: "pdf_pii_scan",
+    description:
+      "Scan PDF body text offline for sensitive PII/secret leaks (emails, MOD-97 IBANs, Luhn credit cards, US SSNs, checksum-validated Turkish TCKN IDs, and API keys). Returns page numbers and masked previews only.",
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      required: ["path"],
+      additionalProperties: false,
+      properties: {
+        path: { type: "string", description: "Path to the local PDF file." },
+        pages: { type: "string", description: "Optional 1-based page range to scan." },
+        password: { type: "string", description: "Optional password for encrypted PDFs." },
+      },
+    },
+  },
+  {
+    name: "pdf_render_pages",
+    description:
+      "Render selected PDF pages to local PNG images completely offline using bundled PDFium WASM (max 20 pages per call, 72-300 DPI). Pair with read_file to visually inspect scanned PDFs, charts, or complex layouts.",
+    annotations: WRITE_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      required: ["path"],
+      additionalProperties: false,
+      properties: {
+        path: { type: "string", description: "Path to the local PDF file." },
+        pages: { type: "string", description: "1-based page range to render (default: '1', max 20 pages)." },
+        dpi: { type: "number", minimum: 72, maximum: 300, description: "Render DPI (default: 150)." },
+        output_dir: { type: "string", description: "Directory for rendered PNG files (default: source directory)." },
+        password: { type: "string", description: "Optional password for encrypted PDFs." },
+        overwrite: { type: "boolean", description: "Allow overwriting existing PNG files (default: false)." },
+      },
+    },
+  },
+  {
+    name: "pdf_unlock_protect",
+    description:
+      "Unlock (decrypt owner-locked or password-protected PDFs) or protect (encrypt with AES-256) a local PDF completely offline using bundled QPDF WASM.",
+    annotations: WRITE_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      required: ["path", "action"],
+      additionalProperties: false,
+      properties: {
+        path: { type: "string", description: "Path to the source PDF file." },
+        action: { type: "string", enum: ["unlock", "protect"], description: "Operation to perform." },
+        password: { type: "string", description: "Password for 'unlock' (leave empty for owner-locked PDFs)." },
+        user_password: { type: "string", description: "Open password for 'protect'." },
+        owner_password: { type: "string", description: "Permissions password for 'protect' (defaults to user_password)." },
+        output_path: { type: "string", description: "Optional output PDF path." },
+        overwrite: { type: "boolean", description: "Allow overwriting an existing output file (default: false)." },
       },
     },
   },
   {
     name: "pdf_form_inspect",
     description:
-      "Inspect interactive AcroForm fields in a local PDF offline: field names, types (text, checkbox, dropdown, option_list, radio_group, button, signature), current values, options, and required/readOnly flags.",
+      "Inspect interactive AcroForm fields in a local PDF offline: names, types, current values, options, and required/readOnly flags.",
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: "object",
       required: ["path"],
       additionalProperties: false,
       properties: {
         path: { type: "string", description: "Path to the local PDF file." },
+        password: { type: "string", description: "Optional password for encrypted PDFs." },
       },
     },
   },
   {
     name: "pdf_form_fill",
     description:
-      "Fill interactive AcroForm fields (text, checkbox, dropdown, option_list, radio_group) in a local PDF offline, with optional flattening and metadata stripping.",
+      "Fill interactive AcroForm fields offline with automatic Unicode font embedding (Turkish/international text supported), optional flattening, and optional deep metadata stripping.",
+    annotations: WRITE_ANNOTATIONS,
     inputSchema: {
       type: "object",
       required: ["path", "values"],
       additionalProperties: false,
       properties: {
         path: { type: "string", description: "Path to the source PDF form file." },
-        values: {
-          type: "object",
-          description: "Object mapping exact field names to values (string for text/radio, boolean for checkbox, string or string[] for dropdown/option_list).",
-        },
-        output_path: {
-          type: "string",
-          description: "Optional output PDF path. Defaults to '<name>.filled.pdf'.",
-        },
-        flatten: {
-          type: "boolean",
-          description: "Flatten form fields into static page content so they become read-only/uneditable (default: false).",
-        },
-        strip_metadata: {
-          type: "boolean",
-          description: "Also strip all metadata from the output PDF (default: false).",
-        },
-        overwrite: {
-          type: "boolean",
-          description: "Allow overwriting an existing output file (default: false).",
-        },
+        values: { type: "object", description: "Object mapping exact field names to values." },
+        output_path: { type: "string", description: "Optional output PDF path." },
+        flatten: { type: "boolean", description: "Flatten form fields into static content (default: false)." },
+        strip_metadata: { type: "boolean", description: "Deeply strip all metadata (default: false)." },
+        password: { type: "string", description: "Optional password for encrypted PDFs." },
+        overwrite: { type: "boolean", description: "Allow overwriting an existing output file (default: false)." },
       },
     },
   },
   {
     name: "pdf_images_to_pdf",
     description:
-      "Combine one or more local PNG or JPEG images into a PDF document completely offline. Supports 'fit' (native image dimensions), 'a4', and 'letter' pages with auto-orientation and optional margins.",
+      "Combine local PNG or JPEG images into a PDF offline. Automatically fixes phone JPEG EXIF orientation (orientations 2-8) and optionally strips EXIF/XMP/IPTC metadata.",
+    annotations: WRITE_ANNOTATIONS,
     inputSchema: {
       type: "object",
       required: ["image_paths", "output_path"],
       additionalProperties: false,
       properties: {
-        image_paths: {
-          type: "array",
-          items: { type: "string" },
-          minItems: 1,
-          description: "Ordered array of local PNG or JPEG image file paths.",
-        },
+        image_paths: { type: "array", items: { type: "string" }, minItems: 1, description: "Ordered array of local PNG or JPEG paths." },
         output_path: { type: "string", description: "Destination path for the generated PDF." },
-        page_size: {
-          type: "string",
-          enum: ["fit", "a4", "letter"],
-          description: "Page sizing mode: 'fit' (default), 'a4', or 'letter' (auto-orients landscape).",
-        },
-        margin_pt: {
-          type: "number",
-          minimum: 0,
-          maximum: 144,
-          description: "Margin around each image in points (default: 0 for 'fit', 24 for 'a4'/'letter').",
-        },
-        strip_metadata: {
-          type: "boolean",
-          description: "Strip all metadata from the output PDF (default: false).",
-        },
-        overwrite: {
-          type: "boolean",
-          description: "Allow overwriting an existing output file (default: false).",
-        },
+        page_size: { type: "string", enum: ["fit", "a4", "letter"], description: "Page sizing mode (default: 'fit')." },
+        margin_pt: { type: "number", minimum: 0, maximum: 144, description: "Margin in points." },
+        strip_metadata: { type: "boolean", description: "Strip EXIF/XMP/IPTC and PDF metadata (default: false)." },
+        overwrite: { type: "boolean", description: "Allow overwriting an existing output file (default: false)." },
       },
     },
   },
@@ -1625,7 +2830,12 @@ const TOOL_HANDLERS = {
   pdf_reorder_rotate: handleReorderRotate,
   pdf_compress_optimize: handleCompressOptimize,
   pdf_watermark: handleWatermark,
+  pdf_page_numbers: handlePageNumbers,
   pdf_extract_text: handleExtractText,
+  pdf_search: handleSearch,
+  pdf_pii_scan: handlePiiScan,
+  pdf_render_pages: handleRenderPages,
+  pdf_unlock_protect: handleUnlockProtect,
   pdf_form_inspect: handleFormInspect,
   pdf_form_fill: handleFormFill,
   pdf_images_to_pdf: handleImagesToPdf,
@@ -1645,14 +2855,8 @@ function sendError(id, code, message) {
 
 async function handleMessage(msg) {
   const { id, method, params } = msg;
-
-  // Notifications have no id and expect no response
-  if (method === "notifications/initialized" || method === "notifications/cancelled") {
-    return;
-  }
-  if (id === undefined || id === null) {
-    return;
-  }
+  if (method === "notifications/initialized" || method === "notifications/cancelled") return;
+  if (id === undefined || id === null) return;
 
   try {
     if (method === "initialize") {
@@ -1663,10 +2867,7 @@ async function handleMessage(msg) {
       sendResult(id, {
         protocolVersion,
         capabilities: { tools: {} },
-        serverInfo: {
-          name: SERVER_NAME,
-          version: SERVER_VERSION,
-        },
+        serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
       });
       return;
     }
@@ -1710,12 +2911,7 @@ async function handleMessage(msg) {
   }
 }
 
-const rl = createInterface({
-  input: process.stdin,
-  crlfDelay: Infinity,
-});
-
-// Serialize message handling so replies stay deterministic and ordered
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 let queue = Promise.resolve();
 rl.on("line", (line) => {
   const trimmed = line.trim();

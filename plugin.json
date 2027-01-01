@@ -2,13 +2,13 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "silopdf",
   "displayName": "SiloPDF",
-  "version": "1.1.0",
-  "description": "100% offline local PDF toolkit for Antigravity — inspect, strip hidden metadata, merge, split, fill AcroForm PDFs, convert PNG/JPEG images to PDF, extract text, rotate, watermark, and optimize PDFs without uploading a single byte to the cloud.",
+  "version": "1.2.0",
+  "description": "100% offline local PDF toolkit for Antigravity — deep metadata & EXIF privacy scrubbing (preserving bookmarks/forms), real raster compression, PDF-to-PNG rendering (PDFium WASM), keyword search, PII leak scan, Unicode watermarks/forms/page numbers, AES-256 unlock/protect (QPDF WASM), merge, split, and EXIF-aware images-to-PDF with zero cloud uploads.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Inspect metadata and hidden properties of a local PDF file",
-    "Fill out a local PDF form and save a flattened copy offline",
-    "Combine local PNG or JPEG images into a single PDF without cloud uploads"
+    "Deeply inspect and scrub hidden metadata, EXIF, and annotation authors from a local PDF",
+    "Search a long PDF for keywords, scan for leaked PII, and render scanned pages to PNG offline",
+    "Compress a large image-heavy PDF and fill a Turkish or international AcroForm offline"
   ],
   "author": {
     "name": "SiloTools",
@@ -22,11 +22,17 @@
     "offline",
     "privacy",
     "metadata",
+    "exif",
+    "pii-scan",
+    "compress",
+    "pdf-to-png",
+    "search",
+    "unicode",
+    "encrypt",
+    "forms",
     "merge",
     "split",
     "watermark",
-    "forms",
-    "images-to-pdf",
     "local"
   ]
 }

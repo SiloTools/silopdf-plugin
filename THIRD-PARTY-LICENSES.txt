@@ -16,3 +16,29 @@ Third-Party Open Source Licenses — SiloPDF
    License: Apache License 2.0
    Source: https://github.com/mozilla/pdf.js
    Permitted for commercial distribution under Apache-2.0.
+
+4. @pdf-lib/fontkit (1.1.1) — lib/fontkit.umd.min.js
+   Copyright (c) Devon Govett and pdf-lib contributors
+   License: MIT License
+   Source: https://github.com/Hopding/fontkit
+   Permitted for commercial distribution under MIT.
+
+5. DejaVu Sans (dejavu-fonts-ttf 2.37.3) — lib/fonts/DejaVuSans.ttf
+   Copyright (c) 2003 by Bitstream, Inc.; DejaVu changes in public domain
+   License: Bitstream Vera / DejaVu Fonts License (permissive)
+   Source: https://dejavu-fonts.github.io/
+
+6. jpeg-js (0.4.4) — lib/jpeg-js/
+   Copyright (c) 2014 Eugene Ware and contributors
+   License: BSD-3-Clause License
+   Source: https://github.com/jpeg-js/jpeg-js
+
+7. @neslinesli93/qpdf-wasm (0.3.1) & qpdf — lib/qpdf/
+   Copyright (c) qpdf-wasm contributors (ISC); qpdf by Jay Berkenbilt and contributors (Apache-2.0)
+   License: ISC License (wrapper) / Apache License 2.0 (qpdf)
+   Source: https://github.com/qpdf/qpdf
+
+8. @hyzyla/pdfium (3.0.1) & PDFium — lib/pdfium/
+   Copyright (c) @hyzyla/pdfium contributors (MIT); PDFium Authors (Apache-2.0 / BSD-3-Clause)
+   License: MIT License (wrapper) / Apache License 2.0 (PDFium)
+   Source: https://github.com/hyzyla/pdfium
