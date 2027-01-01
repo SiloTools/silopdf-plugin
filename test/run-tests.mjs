@@ -228,10 +228,10 @@ async function runMcpTests() {
     assert.deepEqual(ping, {});
 
     const toolList = await client.request("tools/list");
-    assert.equal(toolList.tools.length, 8, `Expected 8 tools, got ${toolList.tools.length}`);
+    assert.equal(toolList.tools.length, 11, `Expected 11 tools, got ${toolList.tools.length}`);
     console.log(`  PASS: initialized (${init.protocolVersion}), ping OK, ${toolList.tools.length} tools listed.`);
 
-    console.log("[3/3] Testing all 8 offline PDF tools end-to-end...");
+    console.log("[3/3] Testing all 11 offline PDF tools end-to-end...");
     const { pdfA, pdfB } = await createSamplePdfs(tmpDir);
 
     // 1. pdf_inspect
@@ -241,7 +241,7 @@ async function runMcpTests() {
     assert.equal(inspected.metadata.title, "Confidential Q4 Report");
     assert.equal(inspected.hasXmpMetadata, true);
     assert.equal(inspected.privacyStatus, "metadata_exposed");
-    console.log("  PASS 1/8: pdf_inspect detected exposed metadata + XMP.");
+    console.log("  PASS 1/11: pdf_inspect detected exposed metadata + XMP.");
 
     // 2. pdf_strip_metadata
     const cleanPath = path.join(tmpDir, "docA.clean.pdf");
@@ -253,7 +253,7 @@ async function runMcpTests() {
     assert.equal(stripped.after.pageCount, 3);
     const reInspect = await client.callTool("pdf_inspect", { path: cleanPath });
     assert.equal(reInspect.privacyStatus, "clean");
-    console.log("  PASS 2/8: pdf_strip_metadata cleared Info + XMP + Producer (verified clean).");
+    console.log("  PASS 2/11: pdf_strip_metadata cleared Info + XMP + Producer (verified clean).");
 
     // 3. pdf_merge
     const mergedPath = path.join(tmpDir, "merged.pdf");
@@ -265,7 +265,7 @@ async function runMcpTests() {
     });
     assert.equal(merged.pageCount, 3);
     assert.equal((await client.callTool("pdf_inspect", { path: mergedPath })).privacyStatus, "clean");
-    console.log("  PASS 3/8: pdf_merge combined 2 PDFs with page_ranges + strip_metadata.");
+    console.log("  PASS 3/11: pdf_merge combined 2 PDFs with page_ranges + strip_metadata.");
 
     // 4. pdf_split_extract (both extract and chunk modes)
     const extractedPath = path.join(tmpDir, "extracted.pdf");
@@ -284,7 +284,7 @@ async function runMcpTests() {
     assert.equal(split.chunkCount, 2);
     assert.equal(split.outputs[0].pageCount, 2);
     assert.equal(split.outputs[1].pageCount, 1);
-    console.log("  PASS 4/8: pdf_split_extract passed both extract and chunk split modes.");
+    console.log("  PASS 4/11: pdf_split_extract passed both extract and chunk split modes.");
 
     // 5. pdf_reorder_rotate
     const rotatedPath = path.join(tmpDir, "rotated.pdf");
@@ -299,7 +299,7 @@ async function runMcpTests() {
     assert.equal(rotInspect.pages[0].rotationDeg, 90);
     assert.equal(rotInspect.pages[1].rotationDeg, 180);
     assert.equal(rotInspect.pages[2].rotationDeg, 90);
-    console.log("  PASS 5/8: pdf_reorder_rotate reordered and rotated pages accurately.");
+    console.log("  PASS 5/11: pdf_reorder_rotate reordered and rotated pages accurately.");
 
     // 6. pdf_compress_optimize
     const optPath = path.join(tmpDir, "optimized.pdf");
@@ -310,7 +310,7 @@ async function runMcpTests() {
     });
     assert.ok(opt.afterBytes > 0);
     assert.equal(opt.pageCount, 3);
-    console.log(`  PASS 6/8: pdf_compress_optimize (${opt.beforeBytes} -> ${opt.afterBytes} bytes, ${opt.savedPercent}%).`);
+    console.log(`  PASS 6/11: pdf_compress_optimize (${opt.beforeBytes} -> ${opt.afterBytes} bytes, ${opt.savedPercent}%).`);
 
     // 7. pdf_watermark
     const wmPath = path.join(tmpDir, "watermarked.pdf");
@@ -323,7 +323,7 @@ async function runMcpTests() {
       output_path: wmPath,
     });
     assert.deepEqual(wm.stampedPages, [1, 2, 3]);
-    console.log("  PASS 7/8: pdf_watermark stamped all 3 pages.");
+    console.log("  PASS 7/11: pdf_watermark stamped all 3 pages.");
 
     // 8. pdf_extract_text (verify original text + watermark text)
     const textRes = await client.callTool("pdf_extract_text", { path: wmPath });
@@ -333,7 +333,171 @@ async function runMcpTests() {
       textRes.pages[0].text.includes("CONFIDENTIAL SILO"),
       `Missing watermark text in extracted text: ${textRes.pages[0].text}`
     );
-    console.log("  PASS 8/8: pdf_extract_text extracted body + watermark cleanly.");
+    console.log("  PASS 8/11: pdf_extract_text extracted body + watermark cleanly.");
+
+    // 9. pdf_form_inspect (both non-form and multi-field AcroForm)
+    const noForm = await client.callTool("pdf_form_inspect", { path: pdfA });
+    assert.equal(noForm.hasForm, false);
+    assert.equal(noForm.fieldCount, 0);
+
+    const { PDFDocument: FormPDFDoc } = require(path.join(ROOT, "lib", "pdf-lib.min.js"));
+    const formDoc = await FormPDFDoc.create();
+    const fPage = formDoc.addPage([595.28, 841.89]);
+    const form = formDoc.getForm();
+    const tf = form.createTextField("full_name");
+    tf.setText("Initial");
+    tf.addToPage(fPage, { x: 50, y: 720, width: 220, height: 28 });
+    const cb = form.createCheckBox("agree_terms");
+    cb.addToPage(fPage, { x: 50, y: 670, width: 18, height: 18 });
+    const dd = form.createDropdown("plan");
+    dd.addOptions(["Free", "Pro", "Team"]);
+    dd.select("Free");
+    dd.addToPage(fPage, { x: 50, y: 610, width: 180, height: 28 });
+    const rg = form.createRadioGroup("format");
+    rg.addOptionToPage("A4", fPage, { x: 50, y: 560, width: 18, height: 18 });
+    rg.addOptionToPage("Letter", fPage, { x: 110, y: 560, width: 18, height: 18 });
+    rg.select("A4");
+    const formPath = path.join(tmpDir, "form.pdf");
+    fs.writeFileSync(formPath, Buffer.from(await formDoc.save()));
+
+    const formInfo = await client.callTool("pdf_form_inspect", { path: formPath });
+    assert.equal(formInfo.hasForm, true);
+    assert.equal(formInfo.fieldCount, 4);
+    assert.equal(formInfo.fields.find((f) => f.name === "full_name").type, "text");
+    assert.equal(formInfo.fields.find((f) => f.name === "agree_terms").value, false);
+    assert.deepEqual(formInfo.fields.find((f) => f.name === "plan").options, ["Free", "Pro", "Team"]);
+    assert.equal(formInfo.fields.find((f) => f.name === "format").value, "A4");
+    console.log("  PASS 9/11: pdf_form_inspect detected non-form and 4 AcroForm field types.");
+
+    // 10. pdf_form_fill (unflattened verify + flattened verify + unknown field guard)
+    const filledPath = path.join(tmpDir, "form.filled.pdf");
+    const fillRes = await client.callTool("pdf_form_fill", {
+      path: formPath,
+      values: {
+        full_name: "Ada Lovelace",
+        agree_terms: true,
+        plan: "Pro",
+        format: "Letter",
+      },
+      output_path: filledPath,
+      strip_metadata: true,
+    });
+    assert.equal(fillRes.filledCount, 4);
+    assert.equal(fillRes.flattened, false);
+    const filledInfo = await client.callTool("pdf_form_inspect", { path: filledPath });
+    assert.equal(filledInfo.fields.find((f) => f.name === "full_name").value, "Ada Lovelace");
+    assert.equal(filledInfo.fields.find((f) => f.name === "agree_terms").value, true);
+    assert.equal(filledInfo.fields.find((f) => f.name === "plan").value, "Pro");
+    assert.equal(filledInfo.fields.find((f) => f.name === "format").value, "Letter");
+    assert.equal((await client.callTool("pdf_inspect", { path: filledPath })).privacyStatus, "clean");
+
+    const flatPath = path.join(tmpDir, "form.flat.pdf");
+    const flatRes = await client.callTool("pdf_form_fill", {
+      path: formPath,
+      values: { full_name: "Locked User" },
+      flatten: true,
+      output_path: flatPath,
+    });
+    assert.equal(flatRes.flattened, true);
+    const flatInfo = await client.callTool("pdf_form_inspect", { path: flatPath });
+    assert.equal(flatInfo.fieldCount, 0);
+
+    const badFieldErr = await client.request("tools/call", {
+      name: "pdf_form_fill",
+      arguments: { path: formPath, values: { nonexistent_field: "x" }, output_path: path.join(tmpDir, "badf.pdf") },
+    });
+    assert.equal(badFieldErr.isError, true);
+    assert.match(badFieldErr.content[0].text, /Unknown form field/i);
+    console.log("  PASS 10/11: pdf_form_fill verified editable, flattened, strip_metadata & unknown field guard.");
+
+    // 11. pdf_images_to_pdf (real PNG + JPEG + fit & a4 + bad magic guard)
+    const zlib = await import("node:zlib");
+    const crcTable = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = (c & 1) ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      crcTable[n] = c >>> 0;
+    }
+    const crc32 = (buf) => {
+      let c = 0xffffffff;
+      for (const b of buf) c = crcTable[(c ^ b) & 0xff] ^ (c >>> 8);
+      return (c ^ 0xffffffff) >>> 0;
+    };
+    const pngChunk = (type, data) => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length, 0);
+      const t = Buffer.from(type, "ascii");
+      const crc = Buffer.alloc(4);
+      crc.writeUInt32BE(crc32(Buffer.concat([t, data])), 0);
+      return Buffer.concat([len, t, data, crc]);
+    };
+    // 2x2 solid red PNG
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(2, 0);
+    ihdr.writeUInt32BE(2, 4);
+    ihdr[8] = 8; ihdr[9] = 2; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+    const rawScan = Buffer.from([0, 220, 38, 38, 220, 38, 38, 0, 59, 130, 246, 59, 130, 246]);
+    const tinyPng = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      pngChunk("IHDR", ihdr),
+      pngChunk("IDAT", zlib.deflateSync(rawScan)),
+      pngChunk("IEND", Buffer.alloc(0)),
+    ]);
+    const pngPath = path.join(tmpDir, "sample.png");
+    fs.writeFileSync(pngPath, tinyPng);
+
+    // Generate a 100% genuine baseline JPEG from tinyPng (or valid minimal JPEG fallback)
+    const jpgPath = path.join(tmpDir, "sample.jpg");
+    const { execFileSync } = await import("node:child_process");
+    try {
+      execFileSync("sips", ["-s", "format", "jpeg", pngPath, "--out", jpgPath], { stdio: "ignore" });
+    } catch {
+      // Genuine 1x1 white JPEG (SOI + APP0 + DQT + SOF0 + DHT + SOS + data + EOI)
+      fs.writeFileSync(
+        jpgPath,
+        Buffer.from(
+          "ffd8ffe000104a46494600010100000100010000ffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffc0000b080001000101011100ffc40014000100000000000000000000000000000009ffc40014100100000000000000000000000000000000ffda0008010100003f00d2cf20ffd9",
+          "hex"
+        )
+      );
+    }
+
+    const imgFitPath = path.join(tmpDir, "images-fit.pdf");
+    const imgFit = await client.callTool("pdf_images_to_pdf", {
+      image_paths: [pngPath, jpgPath],
+      output_path: imgFitPath,
+      page_size: "fit",
+      strip_metadata: true,
+    });
+    assert.equal(imgFit.pageCount, 2);
+    assert.equal(imgFit.images[0].format, "png");
+    assert.equal(imgFit.images[1].format, "jpeg");
+    const fitInspect = await client.callTool("pdf_inspect", { path: imgFitPath });
+    assert.equal(fitInspect.pages[0].widthPt, 2);
+    assert.equal(fitInspect.pages[0].heightPt, 2);
+    assert.equal(fitInspect.privacyStatus, "clean");
+
+    const imgA4Path = path.join(tmpDir, "images-a4.pdf");
+    const imgA4 = await client.callTool("pdf_images_to_pdf", {
+      image_paths: [pngPath],
+      output_path: imgA4Path,
+      page_size: "a4",
+      margin_pt: 24,
+    });
+    assert.equal(imgA4.pageCount, 1);
+    const a4Inspect = await client.callTool("pdf_inspect", { path: imgA4Path });
+    assert.equal(Math.round(a4Inspect.pages[0].widthPt), 595);
+    assert.equal(Math.round(a4Inspect.pages[0].heightPt), 842);
+
+    const badImgPath = path.join(tmpDir, "not-image.txt");
+    fs.writeFileSync(badImgPath, "hello world");
+    const badImgErr = await client.request("tools/call", {
+      name: "pdf_images_to_pdf",
+      arguments: { image_paths: [badImgPath], output_path: path.join(tmpDir, "bad-img.pdf") },
+    });
+    assert.equal(badImgErr.isError, true);
+    assert.match(badImgErr.content[0].text, /Unsupported image format/i);
+    console.log("  PASS 11/11: pdf_images_to_pdf verified PNG+JPEG fit, A4, strip_metadata & bad-format guard.");
 
     // Also verify overwrite safeguard works
     const errRes = await client.request("tools/call", {
@@ -342,7 +506,7 @@ async function runMcpTests() {
     });
     assert.equal(errRes.isError, true, "Should refuse overwrite when overwrite is not true");
     assert.match(errRes.content[0].text, /already exists/i);
-    console.log("  PASS extra 1/4: overwrite protection rejected existing output path.");
+    console.log("  PASS extra 1/5: overwrite protection rejected existing output path.");
 
     // Polish test 1: compression honesty note on already-optimized PDF
     const optPath2 = path.join(tmpDir, "optimized2.pdf");
@@ -352,7 +516,7 @@ async function runMcpTests() {
     });
     assert.ok(opt2.savedPercent < 5, `Expected <5% savings on second optimize pass, got ${opt2.savedPercent}%`);
     assert.match(opt2.note, /does not downsample images/i);
-    console.log("  PASS extra 2/4: pdf_compress_optimize diagnostic note verified.");
+    console.log("  PASS extra 2/5: pdf_compress_optimize diagnostic note verified.");
 
     // Polish test 2: likelyScanned detection on blank/vector-only PDF vs text PDF
     const { PDFDocument } = require(path.join(ROOT, "lib", "pdf-lib.min.js"));
@@ -364,7 +528,7 @@ async function runMcpTests() {
     assert.equal(scanText.likelyScanned, true);
     assert.match(scanText.hint, /read_file/i);
     assert.equal(textRes.likelyScanned, false);
-    console.log("  PASS extra 3/4: pdf_extract_text likelyScanned detection verified.");
+    console.log("  PASS extra 3/5: pdf_extract_text likelyScanned detection verified.");
 
     // Polish test 3: watermark WinAnsi guard rejects unsupported Unicode cleanly
     const wmErr = await client.request("tools/call", {
